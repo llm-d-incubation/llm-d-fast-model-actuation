@@ -1,16 +1,7 @@
 # Dockerfile for launcher using vLLM CPU images (for tests without GPU)
-# Supports both arm64 and amd64 architectures
 
-ARG TARGETARCH
-ARG VLLM_VERSION=v0.32.0
-
-# Define base images for each architecture
-FROM public.ecr.aws/q9t5s3a7/vllm-arm64-cpu-release-repo:${VLLM_VERSION} AS base-arm64
-FROM public.ecr.aws/q9t5s3a7/vllm-cpu-release-repo:${VLLM_VERSION} AS base-amd64
-
-# Select the appropriate base image based on TARGETARCH
-# Docker will only pull and use the stage that matches TARGETARCH
-FROM base-${TARGETARCH} AS final
+ARG BASE_IMAGE=docker.io/vllm/vllm-openai:v0.32.0
+FROM ${BASE_IMAGE}
 
 WORKDIR /app
 

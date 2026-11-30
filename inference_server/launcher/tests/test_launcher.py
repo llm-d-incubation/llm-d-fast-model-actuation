@@ -38,7 +38,7 @@ sys.modules["vllm"] = MagicMock()
 sys.modules["vllm.utils"] = MagicMock()
 sys.modules["vllm.utils.argparse_utils"] = MagicMock()
 sys.modules["vllm.entrypoints.openai.api_server"] = MagicMock()
-sys.modules["vllm.entrypoints.openai.cli_args"] = MagicMock()
+sys.modules["vllm.entrypoints.launchers.cli_args"] = MagicMock()
 sys.modules["vllm.entrypoints.serve.utils.api_utils"] = MagicMock()
 
 # Import the application and classes
