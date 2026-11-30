@@ -1,6 +1,6 @@
 # Dockerfile for launcher using vLLM CPU images (for tests without GPU)
 
-ARG BASE_IMAGE=docker.io/vllm/vllm-openai:v0.32.0
+ARG BASE_IMAGE=docker.io/vllm/vllm-openai-cpu:v0.32.0
 FROM ${BASE_IMAGE}
 
 WORKDIR /app
