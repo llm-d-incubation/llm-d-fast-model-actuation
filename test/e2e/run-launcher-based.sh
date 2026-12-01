@@ -300,12 +300,6 @@ df -h
 docker exec fmatest-worker        df -h -P /dev/shm /var/lib/containerd
 docker exec fmatest-control-plane df -h -P /dev/shm /var/lib/containerd
 
-: Bump worker /dev/shm from default 64MB to something big enough for vllm/distributed/device_communicators/shm_broadcast.py
-
-docker exec fmatest-worker mount -o remount,size=250M /dev/shm
-
-docker exec fmatest-worker        df -h -P /dev/shm
-
 : Load the container images into the kind cluster
 
 make load-test-requester-local
