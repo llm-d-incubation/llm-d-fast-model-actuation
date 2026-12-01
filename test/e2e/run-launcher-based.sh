@@ -294,6 +294,12 @@ kubectl get nodes -o name | sed 's%^node/%%' | while read node; do
     kubectl patch node $node --subresource status -p '{"status": {"capacity": {"nvidia.com/gpu": 2}, "allocatable": {"nvidia.com/gpu": 2} }}'
 done
 
+: Examine free space on kind cluster nodes
+
+df -h
+docker exec fmatest-worker        df -h -P /dev/shm /var/lib/containerd
+docker exec fmatest-control-plane df -h -P /dev/shm /var/lib/containerd
+
 : Load the container images into the kind cluster
 
 make load-test-requester-local

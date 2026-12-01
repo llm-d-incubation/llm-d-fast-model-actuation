@@ -144,6 +144,14 @@ spec:
             - name: NAMESPACE
               valueFrom:
                 fieldRef: { fieldPath: metadata.namespace }
+          volumeMounts:
+          - name: dev-shm
+            mountPath: /dev/shm
+      volumes:
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 400Mi
 ---
 apiVersion: fma.llm-d.ai/v1alpha1
 kind: LauncherPopulationPolicy

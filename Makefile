@@ -17,6 +17,7 @@ POPULATOR_IMG ?= $(CONTAINER_IMG_REG)/launcher-populator:$(IMAGE_TAG)
 TARGETARCH ?= $(shell go env GOARCH)
 
 CLUSTER_NAME ?= fmatest
+WORKER_NODES ?= $(CLUSTER_NAME)-worker
 
 .PHONY: build-launcher
 build-launcher:
@@ -79,7 +80,7 @@ build-test-launcher-local:
 
 .PHONY: load-test-launcher-local
 load-test-launcher-local:
-	kind load docker-image ${TEST_LAUNCHER_IMG} --name ${CLUSTER_NAME}
+	kind load docker-image ${TEST_LAUNCHER_IMG} --name ${CLUSTER_NAME} --nodes $(WORKER_NODES)
 
 .PHONY: build-populator-local
 build-populator-local:
