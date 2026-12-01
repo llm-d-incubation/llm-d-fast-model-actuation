@@ -15,6 +15,6 @@
 | **sigs.k8s.io/controller-runtime** | `v0.22.5` | tag | `go.mod` line 14 | [kubernetes-sigs/controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) |
 | **github.com/prometheus/client_golang** | `v1.24.1` | tag | `go.mod` line 6 | [prometheus/client_golang](https://github.com/prometheus/client_golang) |
 | **vllm/vllm-openai** | `v0.32.0` | tag | `cmd/requester/README.md`; `dockerfiles/Dockerfile.launcher.benchmark` line 1 (`BASE_IMAGE`) | [vllm-project/vllm](https://github.com/vllm-project/vllm) |
-| **vllm (CPU build)** | `v0.32.0` | tag | `dockerfiles/Dockerfile.launcher.cpu` line 5 (`VLLM_VERSION`) | [vllm-project/vllm](https://github.com/vllm-project/vllm) |
+| **vllm (CPU build)** | `v0.32.0` | tag | `dockerfiles/Dockerfile.launcher.cpu` line 3 (`BASE_IMAGE`) | [vllm-project/vllm](https://github.com/vllm-project/vllm) |
 | **nvidia/cuda** | `12.8.0-base-ubuntu22.04` | tag | `dockerfiles/Dockerfile.requester` line 31 | [NVIDIA CUDA](https://hub.docker.com/r/nvidia/cuda) |
 | **projectquay/golang (builder image)** | `1.27` | tag | `dockerfiles/Dockerfile.requester` line 2 | [projectquay/golang](https://quay.io/repository/projectquay/golang) |

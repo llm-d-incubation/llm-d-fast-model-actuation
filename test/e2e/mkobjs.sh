@@ -151,7 +151,7 @@ spec:
       - name: dev-shm
         emptyDir:
           medium: Memory
-          sizeLimit: 200Mi
+          sizeLimit: 300Mi
 ---
 apiVersion: fma.llm-d.ai/v1alpha1
 kind: LauncherPopulationPolicy
