@@ -43,11 +43,11 @@ build-requester:
 push-requester:
 	docker push $(REQUESTER_IMAGE)
 
-.PHONY: build--and-push-requester ## multi-platform
+.PHONY: build-and-push-requester ## multi-platform
 build-and-push-requester:
 	docker buildx build --push -t $(REQUESTER_IMAGE) -f dockerfiles/Dockerfile.requester . --progress=plain --platform linux/amd64,linux/arm64
 
-.PHONY: build--and-push-test-requester ## multi-platform
+.PHONY: build-and-push-test-requester ## multi-platform
 build-and-push-test-requester:
 	KO_DOCKER_REPO=$(CONTAINER_IMG_REG) ko build -B ./cmd/test-requester -t ${REQUESTER_IMG_TAG} --platform linux/amd64,linux/arm64
 
