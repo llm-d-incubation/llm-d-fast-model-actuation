@@ -117,7 +117,7 @@ jobs:
             CONTAINER_IMG_REG=ghcr.io/${reg@L} \
             REQUESTER_IMG_TAG=$TAG
 
-          echo "Requester image published: ghcr.io/${reg@L}/test-requester:$TAG"
+          echo "Test requester image published: ghcr.io/${reg@L}/test-requester:$TAG"
 
       # -----------------------------------------
       # 8. Build and push launcher images
