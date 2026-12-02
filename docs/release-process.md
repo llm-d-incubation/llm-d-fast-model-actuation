@@ -61,11 +61,13 @@ git push origin v0.3.1  # or your tag name
 
 Once you publish the release, the `publish-release` workflow runs automatically and performs the following steps:
 
-1. **Builds 4 container images**:
+1. **Builds 6 container images**:
    - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/dual-pods-controller:v0.3.1`
    - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/launcher-populator:v0.3.1`
    - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/launcher:v0.3.1`
+   - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/test-launcher:v0.3.1`
    - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/requester:v0.3.1`
+   - `ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/test-requester:v0.3.1`
 
 2. **Updates Helm chart values** with the release-specific image references
 
