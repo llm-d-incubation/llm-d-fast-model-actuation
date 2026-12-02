@@ -1,6 +1,7 @@
-# Dual-Pods Benchmarking Tool
-The **Dual-Pods Benchmarking Tool** measures and reports the startup and readiness
-latency of model-serving pods within the LLM-D Fast Model Actuation workflow.
+# Dual-Pods Benchmarking
+**Dual-Pods Benchmarking** measures and reports the startup and readiness
+latency of model-serving pods within the LLM-D Fast Model Actuation workflow. The
+benchmarking itself primarily runs in [llm-d-benchmark](https://github.com/llm-d/llm-d-benchmark).
 
 ## Purpose
 The goal is to quantify and compare how quickly a model-serving duo (server-requesting
@@ -16,10 +17,11 @@ is *high predictability*, which is defined as achieving close to 100% hot-start 
 (awakening available, sleeping pods on cluster GPUs) as a function of total inference
 server requests for common user scenarios.
 
-FMA benchmarking is also intended to work alongside the
-[Workload Variant Autoscaler (WVA)](https://github.com/llm-d/llm-d-workload-variant-autoscaler):
-some benchmarking scenarios may involve WVA-triggered scaling, and we want to
-demonstrate FMA working with WVA as an integrated system.
+FMA benchmarking is also intended to work alongside standard autoscalers. FMA now
+integrates with KEDA, so some benchmarking scenarios may involve autoscaler-triggered
+scaling, and we want to demonstrate FMA working as an integrated system. See the
+[FMA + KEDA guide](https://github.com/llm-d/llm-d/tree/main/guides/fast-model-actuation/fast-model-actuation-keda)
+and its [benchmark results](https://github.com/llm-d/llm-d/tree/main/guides/fast-model-actuation/fast-model-actuation-keda/benchmark-results).
 
 ## Measurement Layers
 
@@ -32,32 +34,35 @@ direct scope but is referenced for completeness and handoff to other frameworks.
 | ----- | ----- | ------- | ----------- |
 | **L1: Actuation** | Requester pod readiness | T_actuation (requester container start to readiness), T_wake (DPC wakes sleeping vLLM instance), Hot_hit_rate (hot-start hits), Warm_hit_rate (warm-start hits), T_cold_launcher (launcher creation to vLLM readiness relay), T_instance_create (DPC instance creation request receipt to instance readiness relay) | llm-d-benchmark new harness |
 | **L2: Inference Readiness** | First inference response | T_e2e (requester container start to first inference response), T_first_token (requester ready to first inference response) | llm-d-benchmark nop/inference-perf harness |
-| **L3: Steady-State** | Throughput/latency | TPOT (time per output token), throughput, queue depth, KV cache usage, replica stability | llm-d-benchmark / WVA |
+| **L3: Steady-State** | Throughput/latency | TPOT (time per output token), throughput, queue depth, KV cache usage, replica stability | llm-d-benchmark |
 
 **Metric definitions:**
 
-- **T_actuation**: Time from the requester's inference-server container start (its `State.Running.StartedAt`) to requester pod readiness (the kubelet's readiness probe on the requester pod succeeds, marking the Pod's Ready condition True). This baseline matches the controller's own `fma_actuation_seconds` metric (as of [#599](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/pull/599)) and, by design, excludes the earlier requester scheduling and container-startup latency. By the readiness point, the DPC has bound the requester to a server-providing pod, verified the vLLM instance is serving, and relayed readiness to the requester. For FMA paths, spans different sub-components depending on the actuation path: hot start (T_wake), warm start (T_instance_create), or cold start with launcher (T_cold_launcher). For the non-FMA cold start, T_actuation is measured directly with no FMA-specific sub-components.
+- **T_actuation**: Time from the requester's inference-server container start (its `State.Running.StartedAt`) to requester pod readiness (the kubelet's readiness probe on the requester pod succeeds, marking the Pod's Ready condition True). This baseline matches the controller's own `fma_actuation_seconds` metric (as of [#599](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/pull/599)) and, by design, excludes the earlier requester scheduling and container-startup latency. By the readiness point, the DPC has bound the requester to a server-providing pod, verified the vLLM instance is serving, and relayed readiness to the requester. As of v0.8.0, the requester reaches its server-providing pod through a requester-side TCP proxy (New API, the default); a point-in-time A/B measured this proxy's actuation-latency overhead as negligible (see [proxy-overhead-snapshot-v0.8.0-2026-11-20.md](proxy-overhead-snapshot-v0.8.0-2026-11-20.md)). For FMA paths, spans different sub-components depending on the actuation path: hot start (T_wake), warm start (T_instance_create), or cold start with launcher (T_cold_launcher). For the non-FMA cold start, T_actuation is measured directly with no FMA-specific sub-components.
 - **T_wake**: Request-response time for the DPC's `/wake_up` call to a sleeping vLLM instance on the server-providing pod. A part of T_actuation when a hot start occurs.
 - **Hot_hit_rate**: Fraction of server-requesting Pods that get satisfied by waking a sleeping vLLM instance (hot start).
 - **Warm_hit_rate**: Fraction of server-requesting Pods that get satisfied by an existing launcher pod (warm start), avoiding the cost of creating a new launcher pod.
 - **T_cold_launcher**: Time from from launcher Pod creation (matching T_launcher_schedule) to the DPC successfully relaying readiness to the requester pod (DPC V5 log: "Successfully relayed the readiness"). A constituent of T_actuation for cold start (with launcher) cases, covering launcher pod scheduling, launcher startup, and vLLM instance creation. Does not include the earlier portion of T_actuation (requester scheduling and DPC reconciliation before the launcher pod is created).
-- **T_instance_create**: Time from the launcher receiving a create request ([#497](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/497) tracks adding subsecond launcher logging for this instant) to the DPC successfully relaying readiness to the requester pod (DPC V5 log: "Successfully relayed the readiness"). Includes the benefit of vLLM module preloading. Applies to both cold start (with launcher) and warm start paths.
+- **T_instance_create**: Time from the launcher receiving a create request (subsecond launcher logging for this instant was added per [#497](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/497)) to the DPC successfully relaying readiness to the requester pod (DPC V5 log: "Successfully relayed the readiness"). Includes the benefit of vLLM module preloading. Applies to both cold start (with launcher) and warm start paths.
 - **T_e2e**: Total time from the requester's inference-server container start to first successful inference response (T_actuation + T_first_token), sharing T_actuation's container-start baseline. Spans the full actuation and inference readiness path.
 - **T_first_token**: Time from requester pod readiness to receiving the first streamed token from the server-providing pod's vLLM instance (time-to-first-token, post-actuation). Requires streaming inference requests.
 
-**Constituent duration metrics (planned):**
+**Constituent duration metrics:**
 
 The following metrics break T_cold_launcher and T_instance_create into their constituent durations.
 Collecting them requires correlating Kubernetes object timestamps, DPC log messages, and
-launcher logs. The fidelity of each (e.g., delay in retrieving/parsing DPC logs)
-needs further evaluation before they are added to the benchmarking harness.
+launcher logs. The enabling DPC and launcher log statements have since been delivered (see
+[#495](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/495) and
+[#497](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/497)); the
+fidelity of each (e.g., delay in retrieving/parsing DPC logs) still needs further evaluation
+before they are added to the benchmarking harness.
 
 | Metric | Definition | Observable Via |
 | ------ | ---------- | -------------- |
 | **T_launcher_schedule** | Launcher pod `creationTimestamp` to `PodScheduled` condition `lastTransitionTime` | Kube pod status |
 | **T_launcher_startup** | Launcher pod `PodScheduled` to `Ready` condition `lastTransitionTime` | Kube pod status |
-| **T_dpc_react** | Launcher pod `Ready` to DPC issuing `CreateNamedInstance`. Applies to cold start (with launcher) only; it does not include later DPC actions (e.g., updating launcher pod labels/annotations), which occur during instance creation and are captured by T_instance_ready. | DPC logs (not yet observable; [#495](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/495) tracks adding a pre-`CreateNamedInstance` log statement) |
-| **T_instance_ready** | DPC issuing the `CreateNamedInstance` HTTP request to the launcher ([#495](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/495) tracks adding a pre-call log) to DPC successfully relaying readiness to the requester pod (DPC V5 log: "Successfully relayed the readiness"). Applies to both cold start (with launcher) and warm start paths. | DPC logs + Kube pod status |
+| **T_dpc_react** | Launcher pod `Ready` to DPC issuing `CreateNamedInstance`. Applies to cold start (with launcher) only; it does not include later DPC actions (e.g., updating launcher pod labels/annotations), which occur during instance creation and are captured by T_instance_ready. | DPC logs (the pre-`CreateNamedInstance` log statement was added per [#495](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/495)) |
+| **T_instance_ready** | DPC issuing the `CreateNamedInstance` HTTP request to the launcher (the pre-call log was added per [#495](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/495)) to DPC successfully relaying readiness to the requester pod (DPC V5 log: "Successfully relayed the readiness"). Applies to both cold start (with launcher) and warm start paths. | DPC logs + Kube pod status |
 
 Relationships:
 - T_cold_launcher ≈ T_launcher_schedule + T_launcher_startup + T_dpc_react + T_instance_ready
@@ -75,7 +80,6 @@ tracing (e.g., OpenTelemetry spans) could be considered.
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | **Fast Replica Scale Up**          | As a ModelService Owner, I can scale up the number of active replicas for a variant from 0 to 1 or 1 to N with minimal latency         |
 | **Introducing New Variant**        | As a ModelService Owner, I can deploy a newly released variant in anticipation of user requests                                         |
-| **Resource Scaling and Stress Test** | As a Workload Owner, I can stress-test my namespace's resource capacity at scale (many models, many requesters) for numerous purposes (e.g., management reports, load characterization, future resource requests) |
 | **Maintenance Planning**           | As a Cluster Operator, I can validate the cluster performance is similar or better after node maintenance schedules and upgrades         |
 
 
@@ -119,7 +123,6 @@ Cell annotations indicate which measurement layers apply:
 | ---------------------------------- | :-----------------: | :------------------------: | :--------: | :-------: |
 | **Fast Replica Scale Up**          | L1+L2               | L1+L2                      | L1+L2      | L1+L2     |
 | **Introducing New Variant**        | L1+L2               | L1+L2                      | L1+L2      | --        |
-| **Resource Scaling and Stress Test** | L1+L2+L3          | L1+L2+L3                   | L1+L2+L3   | L1+L2+L3  |
 | **Maintenance Planning**           | L1+L2+L3            | L1+L2+L3                   | L1+L2+L3   | L1+L2+L3  |
 
 
@@ -129,7 +132,6 @@ Cell annotations indicate which measurement layers apply:
 | ---------------------------------- | ------------ | ----------------------------- |
 | **Fast Replica Scale Up**          | Core FMA value proposition: how fast can the DPC bring replicas online? Directly measures the benefit of sleep/wake and launcher preloading over cold starts. | FMA spec variants with different replica counts |
 | **Introducing New Variant**        | Measures actuation latency for a previously unseen model (cold cache, no sleeping instances for this model). Assumes the launcher population controller (LPC) has already created the needed launchers. Captures the "day 1" deployment experience. | FMA scenario variants with different models and the nop harness for actuation timing |
-| **Resource Scaling and Stress Test** | Stress-tests namespace resource capacity at scale (many models, many requesters) for performance characterization, cost analysis, and capacity planning. | FMA scenarios with different model and replica settings |
 | **Maintenance Planning**           | Regression baseline: run the same scenarios before and after node maintenance or upgrades. Detects performance regressions in actuation latency. | Run the same FMA scenario before and after maintenance |
 
 ## Integration Strategy
@@ -198,8 +200,7 @@ Once actuation paths are classified, isolate the path-specific timing components
 **Phase 3: Multi-replica and scenario coverage**
 
 The initial implementation in [llm-d-benchmark #900](https://github.com/llm-d/llm-d-benchmark/pull/900) scales 0->1->0 per iteration. This phase adds support for scaling
-0->N to cover the "Fast Replica Scale Up" (1->N) and "Resource Scaling and Stress Test"
-scenarios:
+0->N to cover the "Fast Replica Scale Up" (1->N) scenario:
 
 - Add `fma.replicas` config alongside the existing `fma.iterations`.
 - Extend `benchmark_fma()` to scale to N replicas and collect per-pod actuation path
