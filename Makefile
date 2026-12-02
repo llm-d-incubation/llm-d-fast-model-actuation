@@ -31,6 +31,10 @@ push-launcher:
 build-and-push-launcher:
 	docker buildx build --push -t $(LAUNCHER_IMAGE) -f dockerfiles/Dockerfile.launcher.benchmark . --progress=plain --platform linux/amd64,linux/arm64
 
+.PHONY: build-and-push-test-launcher
+build-and-push-test-launcher:
+	docker buildx build --push -t $(CONTAINER_IMG_REG)/test-launcher:$(LAUNCHER_IMG_TAG) -f dockerfiles/Dockerfile.launcher.cpu . --progress=plain --platform linux/amd64,linux/arm64
+
 .PHONY: build-requester
 build-requester:
 	docker build -t $(REQUESTER_IMAGE) -f dockerfiles/Dockerfile.requester . --progress=plain --platform=linux/$(TARGETARCH)
@@ -42,6 +46,10 @@ push-requester:
 .PHONY: build--and-push-requester ## multi-platform
 build-and-push-requester:
 	docker buildx build --push -t $(REQUESTER_IMAGE) -f dockerfiles/Dockerfile.requester . --progress=plain --platform linux/amd64,linux/arm64
+
+.PHONY: build--and-push-test-requester ## multi-platform
+build-and-push-test-requester:
+	KO_DOCKER_REPO=$(CONTAINER_IMG_REG) ko build -B ./cmd/test-requester -t ${REQUESTER_IMG_TAG} --platform linux/amd64,linux/arm64
 
 .PHONY: build-controller-local
 build-controller-local:

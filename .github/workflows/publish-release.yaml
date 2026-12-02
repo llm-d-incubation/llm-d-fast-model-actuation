@@ -95,7 +95,7 @@ jobs:
           echo "Launcher population controller image published: ghcr.io/${reg@L}/launcher-populator:$TAG"
 
       # -----------------------------------------
-      # 7. Build and push requester image
+      # 7. Build and push requester images
       # -----------------------------------------
       - name: Build and push requester image
         run: |
@@ -108,8 +108,19 @@ jobs:
 
           echo "Requester image published: ghcr.io/${reg@L}/requester:$TAG"
 
+      - name: Build and push test-requester image
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          reg="${{ github.repository }}"
+
+          make build-and-push-test-requester \
+            CONTAINER_IMG_REG=ghcr.io/${reg@L} \
+            REQUESTER_IMG_TAG=$TAG
+
+          echo "Requester image published: ghcr.io/${reg@L}/test-requester:$TAG"
+
       # -----------------------------------------
-      # 8. Build and push launcher image
+      # 8. Build and push launcher images
       # -----------------------------------------
       - name: Build and push launcher image
         run: |
@@ -121,6 +132,17 @@ jobs:
             LAUNCHER_IMG_TAG=$TAG
 
           echo "Launcher image published: ghcr.io/${reg@L}/launcher:$TAG"
+
+      - name: Build and push test-launcher image
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          reg="${{ github.repository }}"
+
+          make build-and-push-test-launcher \
+            CONTAINER_IMG_REG=ghcr.io/${reg@L} \
+            LAUNCHER_IMG_TAG=$TAG
+
+          echo "Test launcher image published: ghcr.io/${reg@L}/test-launcher:$TAG"
 
       # -----------------------------------------
       # 9. Update Helm chart values with release images
