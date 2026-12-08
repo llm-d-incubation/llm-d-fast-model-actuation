@@ -88,7 +88,7 @@ is not yet supported.
   cluster. Also creates an
   [InferencePool](https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/api/v1/inferencepool_types.go)
   object and associated llm-d objects for each of those model
-  variants. Also creates, when launchers are used, the
+  variants. Also creates the
   `InferenceServerConfig`, `LauncherConfig`, and
   `LauncherPopulationPolicy` objects that direct FMA's construction of
   server-providing Pods.
@@ -100,9 +100,11 @@ is not yet supported.
 
 ## Scope Notes
 
-Note: this document covers the design for both milestones 2 and 3.
-Milestone 2 used vLLM sleep/wake but no launchers.
-Milestone 3 involves both sleep/wake and launchers.
+Note: this document covers the design that uses both vLLM sleep/wake
+and launchers (milestone 3 and later). Milestone 2 used vLLM
+sleep/wake without launchers ("direct providers"); direct providers
+have since been retired (see [Upgrading from direct
+providers](#upgrading-from-direct-providers)).
 
 A deployment of FMA operates within one Kubernetes API object
 namespace. The custom resources defined by FMA are namespaced.  Sadly,
@@ -111,36 +113,16 @@ Kubernetes are cluster-scoped.
 
 ## Drawing
 
-### Direct Providers (Milestone 2)
-
-![Boxes and arrows illustrating the milestone 2 design here](llm-d-fma-arch-m2.drawio.svg)
-
-### Using Launchers (Milestone 3)
-
 ![Boxes and arrows illustrating the milestone 3 design here](llm-d-fma-arch-m3.drawio.svg)
 
 ## Dual Pods API
 
 The API is in [pkg/api](../pkg/api) and in this section.
 
-### Direct Providers API
-
-A server-requesting Pod that requests using only sleep/wake (no
-launcher) does so by having an annotation whose name (key) is
-`dual-pods.llm-d.ai/server-patch` and whose value is a patch string
-(of the Kubernetes "strategic merge" type) that converts the
-server-requesting Pod's `.metadata.labels` and `.spec` into those of a
-_nominal_ server-providing Pod and defines the annotations of that
-Pod.
-
-The dual-pods controller further customizes the nominal
-server-providing Pod to make it run on the same Node as the
-server-requesting Pod and use the same accelerators.
-
 ### Launcher-based API
 
-A server-requesting Pod that requests using a launcher as well as
-sleep/wake does so by having an annotation whose name (key) is
+A server-requesting Pod requests an inference server by having an
+annotation whose name (key) is
 `dual-pods.llm-d.ai/inference-server-config` and whose value is the
 name of an
 [`InferenceServerConfig`](../api/fma/v1alpha1/inferenceserverconfig_types.go)
@@ -185,6 +167,46 @@ objects call for a proactive population of launchers, as follows.
 
 Launcher Pods list their `LauncherConfig` as their controlling owner, so
 `kubectl drain` recognizes them as managed Pods.
+
+### Upgrading from direct providers
+
+Milestone 2 also supported _direct providers_: a server-requesting Pod
+with a `dual-pods.llm-d.ai/server-patch` annotation (and no
+`dual-pods.llm-d.ai/inference-server-config` annotation), from which
+the dual-pods controller derived a server-providing Pod that ran vLLM
+directly, without a launcher. Direct providers have been retired;
+convert such workloads to use an `InferenceServerConfig` and a
+`LauncherConfig` as described above.
+
+The current dual-pods controller treats direct providers as follows.
+
+- A server-requesting Pod that uses the `server-patch` annotation is
+  not served. The controller only reports, in the Pod's
+  `dual-pods.llm-d.ai/status` annotation, that direct providers are no
+  longer supported.
+
+- A leftover direct server-providing Pod that is bound to a
+  server-requesting Pod is left alone while that server-requesting
+  Pod exists. When the server-requesting Pod is gone or being deleted,
+  the controller deletes the server-providing Pod instead of putting
+  it to sleep for reuse.
+
+- The controller ignores leftover _unbound_ (sleeping) direct
+  server-providing Pods, which keep holding accelerator memory. Delete
+  them when upgrading. They are the Pods that have the
+  `dual-pods.llm-d.ai/nominal` annotation, which can be listed as
+  follows.
+
+  ```shell
+  kubectl get pods -o json | jq -r '.items[] | select(.metadata.annotations["dual-pods.llm-d.ai/nominal"] != null) | .metadata.name'
+  ```
+
+The controller no longer reads the `gpu-map` ConfigMap, which it used
+to translate GPU UUIDs to indices for direct providers, and no longer
+needs permission to read ConfigMaps. The controller's `--sleeper-limit`
+flag and the Helm value `dualPodsController.sleeperLimit` have been
+removed; a controller command line that still passes that flag fails
+at startup.
 
 ### User-initiated changes to relevant API objects
 
@@ -259,7 +281,6 @@ The outer product of
 3. (activation style)
 
     - **hot-start**: There is a sleeping vLLM instance that can be woken and used
-    - **direct cold-start**: A new direct server-providing Pod must be created
     - **warm-start**: A suitable launcher exists but must create a new vLLM instance
     - **launcher cold-start**: A new launcher must be created and create a new vLLM instance
 
@@ -274,178 +295,6 @@ The outer product of
     - No launchers need to be deleted first
     - One launcher needs to be deleted first
     - Multiple launchers need to be deleted first
-
-## What goes in a direct server-requesting Pod
-
-Here is an example of a server-requesting Pod that requests a direct provider.
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: example-request
-  annotations:
-    dual-pods.llm-d.ai/admin-port: "8082"
-    dual-pods.llm-d.ai/server-patch: |
-      metadata:
-        labels: {
-          "model-reg": "ibm-granite",
-          "model-repo": "granite-3.3-2b-instruct"}
-      spec:
-        containers:
-        - name: inference-server
-          image: docker.io/vllm/vllm-openai:v0.31.0
-          command:
-          - vllm
-          - serve
-          - --port=8000
-          - --model=ibm-granite/granite-3.3-2b-instruct
-          - --enable-sleep-mode
-          - --max-model-len=32768
-          - --gpu-memory-utilization=0.8
-          env:
-          - name: VLLM_SERVER_DEV_MODE
-            value: "1"
-          - name: VLLM_CACHE_ROOT
-            value: /tmp
-          - name: FLASHINFER_WORKSPACE_BASE
-            value: /tmp
-          - name: XDG_CONFIG_HOME
-            value: /tmp
-          - name: XDG_CACHE_HOME
-            value: /tmp
-          - name: TRITON_HOME
-            value: /tmp
-          readinessProbe:
-            httpGet:
-              path: /health
-              port: 8000
-            initialDelaySeconds: 60
-            periodSeconds: 5
-          resources:
-            limits:
-              cpu: "2"
-              memory: 9Gi
-spec:
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-        - matchExpressions:
-          - key: "nvidia.com/gpu.product"
-            operator: In
-            values: ["NVIDIA-A100-SXM4-80GB"]
-  containers:
-  - name: inference-server
-    image: some-registry/some-namespace/requester@v0.1.0
-    command:
-    - /app/requester
-    - --probes-port=8081
-    - --spi-port=8082
-    - --metrics-port=8083
-    - --debug-port=8084
-    readinessProbe:
-      httpGet:
-        path: /ready
-        port: 8081
-      initialDelaySeconds: 2
-      periodSeconds: 5
-    resources:
-      limits:
-        nvidia.com/gpu: "1"
-        cpu: "200m"
-        memory: 250Mi
-```
-
-Following are some features to note.
-
-- The container that runs the requester must be named
-  "inference-server", and this will also be the name of the container
-  that runs vLLM. This simple way of identifying the relevant
-  container could be changed if we found a need.
-
-- The server patch is in strategic merge patch format.
-
-- The Pod labels that match the right InferencePool go on the nominal
-  server-providing Pod and not on the server-requesting Pod.
-
-- When the server-requesting Pod is part of a set (e.g.: ReplicaSet,
-  StatefulSet, LeaderWorkerSet), the server patch must also change the
-  Pod's labels in such a way that the nominal server-providing Pod
-  does not match the Pod label selector in the definition of the
-  set. We want the set controller to see and manage only the
-  server-requesting Pods.
-
-- While this simple example downloads the model from HuggingFace, you
-  could use other techniques. Most of the features of a Kubernetes Pod
-  are available, including usage of storage volumes.
-
-- Explicit settings of the environment variables VLLM_CACHE_ROOT,
-  FLASHINFER_WORKSPACE_BASE, XDG_CONFIG_HOME, XDG_CACHE_HOME, and
-  TRITON_HOME are needed when running as an unprivileged user in an
-  OpenShift cluster; in this case the home directory inside the
-  container is the un-writable root directory `/`.
-
-- The server-providing Pod needs enough main memory to hold the model
-  tensors that are off-loaded from the GPU memory when the vLLM
-  instance goes to sleep. This off-loading and memory usage happens
-  when the instance is first put to sleep, so an inadequate setting
-  only causes a problem at this late time.
-
-- The server-requesting Pod needs very little CPU and main memory. It
-  needs to state the inference server's requirement for accelerators,
-  so that they get allocated and assigned to the requester container
-  --- even though it will not actually use them.
-
-## The corresponding nominal server-providing Pod
-
-Here is an example of what the dual-pods controller would derive.
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: example-request-dual-xyzzy
-spec:
-  nodeSelector: { "kubernetes.io/hostname": "somenode" }
-  containers:
-  - name: inference-server
-    image: docker.io/vllm/vllm-openai:v0.31.0
-    command:
-    - vllm
-    - serve
-    - --port=8000
-    - --model=ibm-granite/granite-3.3-2b-instruct
-    - --enable-sleep-mode
-    - --max-model-len=32768
-    - --gpu-memory-utilization=0.8
-    env:
-    - name: VLLM_SERVER_DEV_MODE
-      value: "1"
-    - name: VLLM_CACHE_ROOT
-      value: /tmp
-    - name: FLASHINFER_WORKSPACE_BASE
-      value: /tmp
-    - name: XDG_CONFIG_HOME
-      value: /tmp
-    - name: XDG_CACHE_HOME
-      value: /tmp
-    - name: TRITON_HOME
-      value: /tmp
-    - name: CUDA_VISIBLE_DEVICES
-      value: "3"
-    readinessProbe:
-      httpGet:
-        path: /health
-        port: 8000
-      initialDelaySeconds: 60
-      periodSeconds: 5
-    resources:
-      limits:
-        nvidia.com/gpu: "0"
-        cpu: "2"
-        memory: 9Gi
-```
 
 ## Launcher-based Pods
 
@@ -493,6 +342,21 @@ spec:
               cpu: "200m"
               memory: 250Mi
 ```
+
+Following are some features to note.
+
+- The container that runs the requester must be named
+  "inference-server".
+
+- The server-requesting Pod needs very little CPU and main memory. It
+  needs to state the inference server's requirement for accelerators,
+  so that they get allocated and assigned to the requester container
+  --- even though it will not actually use them.
+
+- The Pod labels that match the right InferencePool belong in the
+  `InferenceServerConfig` (see `labels` below), not on the
+  server-requesting Pod. The dual-pods controller puts them on the
+  launcher Pod while it hosts the awake vLLM instance.
 
 Following is an example of what the referenced config object might
 look like.
@@ -814,36 +678,30 @@ not in the process of being deleted, the controller will relay
 readiness from the provider to the requester if it has not already
 done so for the current state.
 
-Just before creating a new server-providing Pod, the controller
-enforces the budget on accelerator memory for sleeping vLLM instances
-(see below).
-
-TODO: remaining updates for milestone 3
-
 When making a new vLLM instance: the Kubernetes scheduler and kubelet
 have already assured that there is no other server-requesting Pod
 using any of those accelerators, and the behavior of this controller
 means that consequently there is no awake vLLM instance using any of
 those accelerators. The controller creates the new vLLM instance by
-creating a new server-providing Pod. This Pod uses the
-CUDA_VISIBLE_DEVICES environment variable to convey the assigned set
-of accelerators.
+asking a launcher (creating a launcher Pod first if needed) to launch
+it, passing the assigned set of accelerators (see [GPU UUID
+vs. Index](#gpu-uuid-vs-index)).
 
 ### Respecting the accelerator memory budget
 
 At present the dual-pods controller uses a simple approximation: a
-limit on the number of sleeping vLLM instances, which must be obeyed
-whenever there is an awake vLLM instance (using the same GPU). In our
-experience the amount of GPU memory used by a sleeping vLLM instance
-does not vary very much. Multiplying the observed upper limit, for a
-given type of GPU, by limit on number of sleeping vLLM instances gives
-the GPU memory reserved for sleeping instances.
+limit on the number of vLLM instances in each launcher, the
+`LauncherConfig`'s `.spec.maxInstances`. At most one of those
+instances is awake, so this bounds the number of sleeping instances
+that can share the accelerators with an awake one (see [GPU memory
+planning](#gpu-memory-planning)). In our experience the amount of GPU
+memory used by a sleeping vLLM instance does not vary very much.
 
-The controller enforces the limit on the number of sleeping vLLM
-instances just before creating a new instance. The enforcement
-consists of deleting instances as needed, least recently used
-first. This very simple policy is our starting point. More complex
-policies could be developed, based on observed need.
+When a request needs a new instance and every suitable launcher is
+full, the controller reclaims capacity by deleting sleeping
+instances, least recently used first. This very simple policy is our
+starting point. More complex policies could be developed, based on
+observed need.
 
 ### Readiness Relay
 
@@ -854,22 +712,20 @@ The relay of readiness goes as follows.
   conveys the boolean value for readiness of the real inference server
   container.
 
-- When dual-pods controller knows that the server-providing Pod is
-  ready (as reported through an informer on those Pods), the
-  controller tells the requester that the inference server is ready
-  (if the controller has not already done so).
+- When dual-pods controller knows that the bound vLLM instance is
+  awake, the controller tells the requester that the inference server
+  is ready (if the controller has not already done so).
 
-- When dual-pods controller knows that the server-providing Pod is not
-  ready (as reported through an informer on those Pods), the
-  controller tells the requester that the inference server is not
-  ready (if the controller has not already done so).
+- When dual-pods controller knows that the bound vLLM instance is not
+  awake, the controller tells the requester that the inference server
+  is not ready (if the controller has not already done so).
 
 ### Requester TCP Proxy
 
 The requester container includes a TCP proxy server that can forward
 inference (and any others that use the same port, such as Prometheus
 metrics scraping) requests to the actual vLLM instance running in the
-server-providing Pod (typically managed by the launcher). This lets
+server-providing Pod (managed by a launcher). This lets
 clients send requests to the server-requesting Pod without needing to
 know the port that vLLM is listening on.
 
@@ -901,16 +757,14 @@ address and inference port number of the vLLM instances are known and
 then configures the proxy. The requester then starts listening on its
 proxy port before the configuration operation returns successfully.
 
-In the case of using a launcher Pod (rather than a direct (i.e., milestone
-2) provider), the dual-pods controller chooses the inference port
-number for vLLM from those listed in the `.spec.inferencePorts` of the
+The dual-pods controller chooses the inference port number for vLLM
+from those listed in the `.spec.inferencePorts` of the
 `LauncherConfig` object, naturally avoiding ones that are being used
 by other vLLM instances in the same launcher.
 
-For a launcher-based provider, the controller applies the labels and
-annotations specified in the InferenceServerConfig (regardless of
-whether the EPP cares about them) to the launcher Pod once its bound
-instance is serving. It then configures the requester's proxy and
+The controller applies the labels and annotations specified in the
+InferenceServerConfig (regardless of whether the EPP cares about them)
+to the launcher Pod once its bound instance is serving. It then configures the requester's proxy and
 relays readiness to the requester. The inference clients using the
 proxy should wait for requester readiness.
 
@@ -951,17 +805,7 @@ The proxy is configured through a resource at `/v1/proxy/config` (see
 The GPU assignment query from the dual-pods controller to the
 server-requesting Pod returns a list of GPU UUIDs.
 
-When the server-providing Pod is a launcher (milestone 3), the
-launcher reads the UUIDs of the GPUs on its node, and the request to
-launch a vLLM instance carries the list of assigned GPU UUIDs. The
+The launcher reads the UUIDs of the GPUs on its node, and the request
+to launch a vLLM instance carries the list of assigned GPU UUIDs. The
 launcher translates from UUID to index and puts the list of indices in
 the vLLM container's CUDA_VISIBLE_DEVICES.
-
-In the direct provider case (milestone 2), the dual-pods controller
-translates the GPU UUID list to a list of GPU indices to put in the
-CUDA_VISIBLE_DEVICES envar of the server-providing Pod. To support
-that translation, we use a ConfigMap named "gpu-map". There is [a
-script](../scripts/ensure-nodes-mapped.sh) that ensures that the
-ConfigMap is populated with the needed information. The dual-pods
-controller reads the mapping from GPU UUID to index from that
-ConfigMap.

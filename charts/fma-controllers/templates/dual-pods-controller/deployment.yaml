@@ -90,7 +90,6 @@ spec:
         - /ko-app/dual-pods-controller
         - "-v={{ .Values.dualPodsController.verbosity }}"
         - "--namespace={{ .Release.Namespace }}"
-        - "--sleeper-limit={{ .Values.dualPodsController.sleeperLimit }}"
         - "--debug-accelerator-memory={{ .Values.dualPodsController.debugAcceleratorMemory }}"
         ports:
         - containerPort: 8002

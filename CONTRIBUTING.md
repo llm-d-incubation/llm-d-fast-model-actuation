@@ -199,7 +199,7 @@ The repository contains the following deployable components.
 
   | Component | Language | Source | Description |
   |---|---|---|---|
-  | **Dual-Pods Controller** | Go | `cmd/dual-pods-controller/`, `pkg/controller/dual-pods/` | Manages server-providing Pods (milestone 2) and launched vLLM instances (milestone 3) in reaction to server-requesting Pods. Handles binding, sleep/wake, and readiness relay. |
+  | **Dual-Pods Controller** | Go | `cmd/dual-pods-controller/`, `pkg/controller/dual-pods/` | Manages launcher-based server-providing Pods and the vLLM instances they host in reaction to server-requesting Pods. Handles binding, sleep/wake, and readiness relay. |
   | **Launcher-Populator Controller** | Go | `cmd/launcher-populator/`, `pkg/controller/launcher-populator/` | Proactively creates launcher pods on nodes based on `LauncherPopulationPolicy` CRDs. |
   | **Requester** | Go | `cmd/requester/`, `pkg/server/requester/` | Lightweight binary running in server-requesting Pods. Exposes SPI endpoints for GPU info and readiness relay. |
   | **Launcher** | Python | `inference_server/launcher/` | FastAPI service managing multiple vLLM subprocess instances via REST API. |
@@ -239,7 +239,6 @@ This is an **incubating component** in the llm-d ecosystem, focused on fast mode
 * **`docs/`**: Documentation (see [`docs/README.md`](docs/README.md) for full index)
 
 * **`test/e2e/`**: End-to-end test scripts
-  * `run.sh`: Standard dual-pods E2E test
   * `run-launcher-based.sh`: Launcher-based E2E test
 
 * **`dockerfiles/`**: Container image definitions

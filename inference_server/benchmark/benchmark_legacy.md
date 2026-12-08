@@ -11,9 +11,14 @@ directly via Kubernetes API polling and supports three scenarios:
 | `new_variant`  | Sequential deployment of multiple model variants | Introducing New Variant row |
 
 It operates in three modes: `kind` (local Kind cluster), `remote` (OpenShift/remote cluster),
-and `simulated` (mock mode, no real GPUs). This tooling remains functional for standalone
-FMA actuation measurements and serves as a reference for the metrics being integrated into
-llm-d-benchmark.
+and `simulated` (mock mode, no real GPUs). It serves as a reference for the metrics being
+integrated into llm-d-benchmark.
+
+**Note:** this tooling was written for direct providers (milestone 2): its server-requesting
+templates in [deploy/](deploy) use the `server-patch` annotation, and it recognizes cold
+starts by the naming of directly created server-providing Pods. The dual-pods controller no
+longer supports direct providers, so this tooling does not work against a current FMA
+deployment without being ported to launcher-based server-requesting Pods.
 
 ## Baseline Startup Latency
 

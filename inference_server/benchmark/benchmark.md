@@ -108,8 +108,8 @@ using the team's established terminology:
 > `fma.modelMountPath`. Hot start reuses the model already loaded in the sleeping instance.
 >
 > **Note on FMA M2:** FMA Milestone 2 (DPC creating standalone server-providing pods
-> without a launcher) is a distinct actuation path from the non-FMA cold start, but is
-> not included in the benchmarking matrix. The focus is on M3 (launcher-based) paths.
+> without a launcher, AKA direct providers) has been retired, so it is not part of the
+> benchmarking matrix. Only launcher-based paths are benchmarked.
 
 ### Matrix
 

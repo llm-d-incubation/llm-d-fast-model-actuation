@@ -397,8 +397,6 @@ class KindKubernetesOps(KubernetesOps):
                     "--set",
                     "global.nodeViewClusterRole=node-viewer",
                     "--set",
-                    "dualPodsController.sleeperLimit=2",
-                    "--set",
                     "launcherPopulator.enabled=false",
                 ]
             )
