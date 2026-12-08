@@ -27,24 +27,18 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8sruntime "k8s.io/apimachinery/pkg/runtime"
-	k8sserializer "k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -314,12 +308,14 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 			}
 		}
 		// since now requestingPod could be nil, use the providingPod's launcherConfigNameLabelKey
-		// to help determine whether providingPod is launcher-based
-		providingPodLauncherBased := false
-		if providingPod.Labels != nil {
-			_, providingPodLauncherBased = providingPod.Labels[ctlrcommon.LauncherConfigNameLabelKey]
+		// to determine whether providingPod is launcher-based
+		if _, launcherBased := providingPod.Labels[ctlrcommon.LauncherConfigNameLabelKey]; !launcherBased {
+			// A direct server-providing Pod left over from before direct providers
+			// were retired. Nothing can reuse it, so delete it rather than unbind it.
+			// Its finalizer is removed when its deletion is noticed.
+			return ctl.deleteLeftoverDirectProvider(ctx, providingPod)
 		}
-		err := ctl.ensureUnbound(ctx, serverDat, iscName, nodeDat, providingPod, providingPodLauncherBased)
+		err := ctl.ensureUnbound(ctx, serverDat, iscName, nodeDat, providingPod)
 		if err != nil {
 			return processResult{err: err, retry: true}
 		}
@@ -339,6 +335,17 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 	if requestingPod.DeletionTimestamp != nil || serverDat.RequesterDeleteRequested {
 		logger.V(5).Info("Waiting for deletion of server-requesting Pod to finish")
 		return processResult{}
+	}
+
+	if iscName == "" {
+		if _, hasPatch := requestingPod.Annotations[api.ServerPatchAnnotationName]; hasPatch {
+			return ctl.ensureReqStatus(ctx, requestingPod, serverDat,
+				fmt.Sprintf("direct server-providing Pods are no longer supported: replace annotation %q with annotation %q",
+					api.ServerPatchAnnotationName, api.InferenceServerConfigAnnotationName))
+		}
+		return ctl.ensureReqStatus(ctx, requestingPod, serverDat,
+			fmt.Sprintf("empty value for annotation %q", api.InferenceServerConfigAnnotationName),
+		)
 	}
 
 	node, err := ctl.nodeLister.Get(requestingPod.Spec.NodeName)
@@ -368,10 +375,6 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 	var isc *fmav1alpha1.InferenceServerConfig
 	var lc *fmav1alpha1.LauncherConfig
 	var desiredInstanceID string
-	_, launcherBased := requestingPod.Annotations[api.InferenceServerConfigAnnotationName]
-	if launcherBased {
-		logger.V(5).Info("Server requesting Pod is asking for launcher-based server providing Pod")
-	}
 
 	// Fetch the assigned GPUs if that has not already been done.
 	if serverDat.GPUIDsStr == nil {
@@ -393,23 +396,8 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 		serverDat.GPUIDsStr = &gpuIDsStr
 	}
 
-	if !launcherBased && serverDat.GPUIndicesStr == nil {
-		gpuIndices, err := ctl.mapToGPUIndices(requestingPod.Spec.NodeName, serverDat.GPUIDs)
-		if err != nil {
-			return ctl.ensureReqStatus(ctx, requestingPod, serverDat, err.Error())
-		}
-		gpuIndicesStr := strings.Join(gpuIndices, ",")
-		serverDat.GPUIndices = gpuIndices
-		serverDat.GPUIndicesStr = &gpuIndicesStr
-	}
-
-	if launcherBased && providingPod == nil {
+	if providingPod == nil {
 		// from the requestingPod's annotations, get the InferenceServerConfig object
-		if iscName == "" {
-			return ctl.ensureReqStatus(ctx, requestingPod, serverDat,
-				fmt.Sprintf("empty value for annotation %q", api.InferenceServerConfigAnnotationName),
-			)
-		}
 		isc, err = ctl.iscLister.InferenceServerConfigs(ctl.namespace).Get(iscName)
 		if err != nil {
 			return ctl.ensureReqStatus(ctx, requestingPod, serverDat,
@@ -435,99 +423,89 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 	// If there is already a bound server-providing Pod then ensure that it is awake,
 	// ensure status reported, and relay readiness if needed.
 	if providingPod != nil {
-		var serverPort int32
-		if launcherBased {
-			if err := recoverInstanceStateFromLauncherPod(serverDat, providingPod); err != nil {
-				return ctl.ensureReqStatus(ctx, requestingPod, serverDat, err.Error())
-			}
-			serverPort = serverDat.ServerPort
-			ctl.ensureDualityMetric(ctx, serverDat, nodeDat.NodeName, true)
-		} else {
-			_, serverPort, err = utils.GetInferenceServerContainerIndexAndPort(providingPod)
-			if err != nil { // Impossible, because such a providingPod would never be created by this controller
-				return processResult{err: fmt.Errorf("unable to wake up server because port not known: %w", err), retry: true}
-			}
+		if err := recoverInstanceStateFromLauncherPod(serverDat, providingPod); err != nil {
+			return ctl.ensureReqStatus(ctx, requestingPod, serverDat, err.Error())
 		}
-		if launcherBased {
-			if providingPod.Status.PodIP == "" || !utils.IsPodReady(providingPod) {
-				logger.V(5).Info("Bound launcher pod not yet reachable, waiting", "podIP", providingPod.Status.PodIP, "ready", utils.IsPodReady(providingPod))
+		serverPort := serverDat.ServerPort
+		ctl.ensureDualityMetric(ctx, serverDat, nodeDat.NodeName, true)
+		if providingPod.Status.PodIP == "" || !utils.IsPodReady(providingPod) {
+			logger.V(5).Info("Bound launcher pod not yet reachable, waiting", "podIP", providingPod.Status.PodIP, "ready", utils.IsPodReady(providingPod))
+			return processResult{}
+		}
+
+		launcherBaseURL := fmt.Sprintf("http://%s:%d", providingPod.Status.PodIP, ctlrcommon.LauncherServicePort)
+		lClient, err = NewLauncherClient(launcherBaseURL, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}))
+		if err != nil {
+			return processResult{err: err, retry: true}
+		}
+
+		syncResult, err, retry := ctl.syncLauncherInstances(ctx, nodeDat, serverDat.InstancesDeleted, providingPod)
+		if err != nil || retry {
+			if err != nil {
+				return processResult{err: fmt.Errorf("failed to sync launcher instances for bound launcher Pod: %w", err), retry: retry}
+			}
+			logger.V(5).Info("Launcher instance sync requested retry")
+			return processResult{retry: true}
+		}
+
+		_, instancePresent := findInstanceState(syncResult.instances.Instances, serverDat.InstanceID)
+		_, instanceStopped := syncResult.stoppedInstanceIDs[serverDat.InstanceID]
+
+		if instanceStopped || !instancePresent {
+			if instanceStopped || serverDat.InstanceKnownToExist {
+				// instanceStopped is an objective signal that the instance existed
+				// and died — no dependency on in-memory InstanceKnownToExist state.
+				// When !instancePresent && InstanceKnownToExist==true the instance vanished
+				// (e.g. launcher restart) — same treatment.
+				// Delete the requesting Pod first so the intent is durable in the
+				// Kubernetes API; the stopped vLLM instance is cleaned up by the
+				// next sync after the server data is removed.
+				if instanceStopped {
+					logger.V(2).Info("Bound instance found stopped on launcher")
+				} else {
+					logger.V(2).Info("Bound instance not found in launcher, treating as dead")
+				}
+				// Mark as sleeping so that ensureUnbound (called during requester deletion)
+				// does not attempt to POST /sleep on the dead instance.
+				serverDat.Sleeping = ptr.To(true)
+				delStart := time.Now()
+				err = podOps.Delete(ctx, requestingPod.Name, metav1.DeleteOptions{
+					PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
+					Preconditions:     &metav1.Preconditions{UID: &item.UID, ResourceVersion: &requestingPod.ResourceVersion}})
+				delStartStr := delStart.Format(time.RFC3339Nano)
+				if err == nil {
+					logger.V(2).Info("Requested deletion of server-requesting Pod because bound instance stopped", "k8sCallStartTime", delStartStr)
+				} else if apierrors.IsGone(err) || apierrors.IsNotFound(err) {
+					logger.V(2).Info("The server-requesting Pod is already gone", "k8sCallStartTime", delStartStr)
+				} else {
+					return processResult{err: fmt.Errorf("failed to delete server-requesting Pod for stopped instance (started %s): %w", delStartStr, err), retry: true}
+				}
+				serverDat.RequesterDeleteRequested = true
 				return processResult{}
 			}
-
-			launcherBaseURL := fmt.Sprintf("http://%s:%d", providingPod.Status.PodIP, ctlrcommon.LauncherServicePort)
-			lClient, err = NewLauncherClient(launcherBaseURL, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}))
+			// InstanceKnownToExist is false and instance is absent (not stopped) —
+			// not yet created (bind-first path) or controller restarted and lost tracking.
+			// We just synced, so we know the instance is not on the launcher — create directly.
+			serverDat.NeededNewInstance = true
+			if ctl.debugAccelMemory {
+				debugData := make(map[string]any)
+				debugErr := lClient.do(ctx, "gpu-debug-at-create", "GET", "/v2/gpu-debug", nil, &debugData)
+				if debugErr != nil {
+					logger.V(2).Info("Launcher gpu-debug at create failed", "err", debugErr)
+				} else {
+					logger.V(2).Info("Launcher did gpu-debug at create", "gpuUUIDs", serverDat.GPUIDs, "debugData", debugData)
+				}
+			}
+			result, err := lClient.CreateNamedInstance(ctx, serverDat.InstanceID, *serverDat.InstanceConfig)
 			if err != nil {
-				return processResult{err: err, retry: true}
-			}
-
-			syncResult, err, retry := ctl.syncLauncherInstances(ctx, nodeDat, serverDat.InstancesDeleted, providingPod)
-			if err != nil || retry {
-				if err != nil {
-					return processResult{err: fmt.Errorf("failed to sync launcher instances for bound launcher Pod: %w", err), retry: retry}
-				}
-				logger.V(5).Info("Launcher instance sync requested retry")
-				return processResult{retry: true}
-			}
-
-			_, instancePresent := findInstanceState(syncResult.instances.Instances, serverDat.InstanceID)
-			_, instanceStopped := syncResult.stoppedInstanceIDs[serverDat.InstanceID]
-
-			if instanceStopped || !instancePresent {
-				if instanceStopped || serverDat.InstanceKnownToExist {
-					// instanceStopped is an objective signal that the instance existed
-					// and died — no dependency on in-memory InstanceKnownToExist state.
-					// When !instancePresent && InstanceKnownToExist==true the instance vanished
-					// (e.g. launcher restart) — same treatment.
-					// Delete the requesting Pod first so the intent is durable in the
-					// Kubernetes API; the stopped vLLM instance is cleaned up by the
-					// next sync after the server data is removed.
-					if instanceStopped {
-						logger.V(2).Info("Bound instance found stopped on launcher")
-					} else {
-						logger.V(2).Info("Bound instance not found in launcher, treating as dead")
-					}
-					// Mark as sleeping so that ensureUnbound (called during requester deletion)
-					// does not attempt to POST /sleep on the dead instance.
-					serverDat.Sleeping = ptr.To(true)
-					delStart := time.Now()
-					err = podOps.Delete(ctx, requestingPod.Name, metav1.DeleteOptions{
-						PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
-						Preconditions:     &metav1.Preconditions{UID: &item.UID, ResourceVersion: &requestingPod.ResourceVersion}})
-					delStartStr := delStart.Format(time.RFC3339Nano)
-					if err == nil {
-						logger.V(2).Info("Requested deletion of server-requesting Pod because bound instance stopped", "k8sCallStartTime", delStartStr)
-					} else if apierrors.IsGone(err) || apierrors.IsNotFound(err) {
-						logger.V(2).Info("The server-requesting Pod is already gone", "k8sCallStartTime", delStartStr)
-					} else {
-						return processResult{err: fmt.Errorf("failed to delete server-requesting Pod for stopped instance (started %s): %w", delStartStr, err), retry: true}
-					}
-					serverDat.RequesterDeleteRequested = true
-					return processResult{}
-				}
-				// InstanceKnownToExist is false and instance is absent (not stopped) —
-				// not yet created (bind-first path) or controller restarted and lost tracking.
-				// We just synced, so we know the instance is not on the launcher — create directly.
-				serverDat.NeededNewInstance = true
-				if ctl.debugAccelMemory {
-					debugData := make(map[string]any)
-					debugErr := lClient.do(ctx, "gpu-debug-at-create", "GET", "/v2/gpu-debug", nil, &debugData)
-					if debugErr != nil {
-						logger.V(2).Info("Launcher gpu-debug at create failed", "err", debugErr)
-					} else {
-						logger.V(2).Info("Launcher did gpu-debug at create", "gpuUUIDs", serverDat.GPUIDs, "debugData", debugData)
-					}
-				}
-				result, err := lClient.CreateNamedInstance(ctx, serverDat.InstanceID, *serverDat.InstanceConfig)
-				if err != nil {
-					return processResult{err: fmt.Errorf("failed to create vLLM instance %q: %w", serverDat.InstanceID, err), retry: true}
-				}
-				serverDat.InstanceKnownToExist = true
-				launcherDat := ctl.getLauncherData(nodeDat, providingPod.Name)
-				launcherDat.Instances.setLastUsed(serverDat.InstanceID, time.Now())
-				logger.V(2).Info("Created vLLM instance", "instance_id", result.InstanceID, "status", result.Status)
+				return processResult{err: fmt.Errorf("failed to create vLLM instance %q: %w", serverDat.InstanceID, err), retry: true}
 			}
 			serverDat.InstanceKnownToExist = true
+			launcherDat := ctl.getLauncherData(nodeDat, providingPod.Name)
+			launcherDat.Instances.setLastUsed(serverDat.InstanceID, time.Now())
+			logger.V(2).Info("Created vLLM instance", "instance_id", result.InstanceID, "status", result.Status)
 		}
+		serverDat.InstanceKnownToExist = true
 		if serverDat.Sleeping == nil {
 			sleeping, err := ctl.querySleeping(ctx, iscName, providingPod, serverPort)
 			if err != nil {
@@ -541,40 +519,30 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 				return processResult{err: err, retry: true}
 			}
 		}
-		// Reconcile the sleeping label; for a launcher this also applies the
-		// deferred ISC routing labels/annotations in the same update, now that
-		// the instance is serving, so the launcher is not an InferencePool
-		// endpoint before it can serve.
-		if launcherBased {
-			var stop bool
-			if providingPod, stop, err = ctl.applyBoundLauncherLabels(ctx, requestingPod, serverDat, providingPod); stop {
-				return processResult{err: err, retry: err != nil}
-			}
-		} else {
-			if providingPod, err = ctl.ensureSleepingLabel(ctx, providingPod, *(serverDat.Sleeping)); err != nil {
-				return processResult{err: err, retry: true}
-			}
+		// Reconcile the sleeping label; this also applies the deferred ISC
+		// routing labels/annotations in the same update, now that the instance
+		// is serving, so the launcher is not an InferencePool endpoint before
+		// it can serve.
+		var stop bool
+		if providingPod, stop, err = ctl.applyBoundLauncherLabels(ctx, requestingPod, serverDat, providingPod); stop {
+			return processResult{err: err, retry: err != nil}
 		}
 		out := ctl.ensureReqState(ctx, requestingPod, serverDat, shouldAddRequesterFinalizer, false)
 		if out.err != nil {
 			return processResult{err: out.err, retry: true}
 		}
-		// Point the proxy at the provider once the provider has an address to
-		// name. A bound provider that is still starting has none yet, and this
-		// controller is notified again when it gets one. ProxyConfigured is
-		// false here after a restart too, having never been persisted.
-		if !serverDat.ProxyConfigured && providingPod.Status.PodIP != "" {
+		// Point the proxy at the provider. The provider has an address by now,
+		// since an unreachable launcher was waited for above. ProxyConfigured
+		// is false here after a restart too, having never been persisted.
+		if !serverDat.ProxyConfigured {
 			if err = ctl.configureProxy(ctx, serverDat, requestingPod, providingPod, serverPort); err != nil {
 				return processResult{err: err, retry: true}
 			}
 		}
 		// Relay readiness if not already done.
-		// For launcher-based providers, readiness follows the bound instance's
-		// sleeping state rather than the launcher's Pod readiness.
-		ready := utils.IsPodReady(providingPod)
-		if launcherBased {
-			ready = !*serverDat.Sleeping
-		}
+		// Readiness follows the bound instance's sleeping state rather than
+		// the launcher's Pod readiness.
+		ready := !*serverDat.Sleeping
 		var alreadyReady bool
 		if reqCS := getContainerStatus(requestingPod, api.InferenceServerContainerName); reqCS != nil {
 			alreadyReady = reqCS.Ready
@@ -644,61 +612,6 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 		logger.V(2).Info("Deleted server-requesting Pod on unschedulable Node", "k8sCallStartTime", delStartStr)
 		return processResult{}
 	}
-	// What remains to be done is to wake or create a server-providing Pod
-
-	if !launcherBased {
-		serverPatch := requestingPod.Annotations[api.ServerPatchAnnotationName]
-		if serverPatch == "" { // this is bad, somebody has hacked important data
-			return ctl.ensureReqStatus(ctx, requestingPod, serverDat, "the "+api.ServerPatchAnnotationName+" annotation is missing")
-		}
-		// use the server patch to build the server-providing pod, if not already done.
-		desiredProvidingPod, nominalHash, err := serverDat.getNominalServerProvidingPod(ctx, requestingPod, serverPatch, api.ProviderData{
-			NodeName: requestingPod.Spec.NodeName,
-		})
-		if err != nil {
-			return ctl.ensureReqStatus(ctx, requestingPod, serverDat, fmt.Sprintf("failed to construct the nominal server-providing Pod: %s", err.Error()))
-		}
-
-		sleepingAnys, err := ctl.podInformer.GetIndexer().ByIndex(nominalHashIndexName, nominalHash)
-		if err != nil { // impossible
-			return processResult{}
-		}
-		if len(sleepingAnys) > 0 {
-			// They have to be sleeping, the Kube scheduler and kubelet would not have assigned the same
-			// node/gpus to the requester if there was another one awake.
-			if len(sleepingAnys) > 1 {
-				logger.V(2).Info("Unexpected: multiple sleeping Pods match; using the first", "requesterName", requestingPod.Name)
-			}
-			providingPod = sleepingAnys[0].(*corev1.Pod)
-			return ctl.bind(ctx, serverDat, requestingPod, providingPod, nil, false)
-		}
-		// What remains is to make a new server-providing Pod --- if the sleeper budget allows.
-
-		err, retry := ctl.enforceSleeperBudget(ctx, serverDat, requestingPod, ctl.sleeperLimit)
-		if err != nil || retry {
-			return processResult{err: err, retry: retry}
-		}
-		// Sleeper budget is met. Make the new Pod.
-
-		logger.V(3).Info("Creating server-providing pod", "node", requestingPod.Spec.NodeName, "gpus", serverDat.GPUIndicesStr, "labels", desiredProvidingPod.Labels)
-		createStart := time.Now()
-		echo, err := podOps.Create(ctx, desiredProvidingPod, metav1.CreateOptions{})
-		createStartStr := createStart.Format(time.RFC3339Nano)
-		if err != nil {
-			errMsg := err.Error()
-			if invalidPodRE.MatchString(errMsg) {
-				logger.V(2).Info("Failed to create server-providing Pod", "node", requestingPod.Spec.NodeName, "gpus", serverDat.GPUIndicesStr, "k8sCallStartTime", createStartStr, "err", errMsg)
-				return ctl.ensureReqStatus(ctx, requestingPod, serverDat, "the nominal server-providing "+errMsg)
-			}
-			wrappedErr := fmt.Errorf("failed to create server-providing Pod (started %s): %w", createStartStr, err)
-			innerResult := ctl.ensureReqStatus(ctx, requestingPod, serverDat, fmt.Sprintf("failed to create server-providing Pod: %s", errMsg))
-			return processResult{err: errors.Join(wrappedErr, innerResult.err), retry: true}
-		}
-		serverDat.Sleeping = ptr.To(false)
-		logger.V(2).Info("Created server-providing pod", "name", echo.Name, "gpus", serverDat.GPUIndicesStr, "annotations", echo.Annotations, "labels", echo.Labels, "resourceVersion", echo.ResourceVersion, "k8sCallStartTime", createStartStr)
-
-		return ctl.ensureReqStatus(ctx, requestingPod, serverDat)
-	}
 	// What remains to be done is to wake or create a launcher-based server-providing Pod
 
 	lcName := isc.Spec.LauncherConfigName
@@ -740,7 +653,7 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 			// The "bound provider" path will handle instance creation/waking.
 			// This ensures the invariant: vllm awake implies provider Pod is bound.
 			logger.V(5).Info("Selected launcher Pod, binding first", "name", selection.launcherPod.Name, "hasSleepingInstance", selection.hasSleepingInstance, "serverPort", selection.serverPort)
-			return ctl.bind(ctx, serverDat, requestingPod, selection.launcherPod, desiredInstanceState, true)
+			return ctl.bind(ctx, serverDat, requestingPod, selection.launcherPod, desiredInstanceState)
 		}
 		// Fall through to create new launcher Pod.
 	}
@@ -1397,29 +1310,6 @@ func getVLLMInstancePort(inst InstanceState) (int32, error) {
 	return 0, fmt.Errorf("missing annotations[%s]", VllmConfigInferencePortAnnotationKey)
 }
 
-// ensureSleepingLabel makes the Pod's sleeping label match desired, updating
-// via the API if needed. It returns the current Pod (the updated echo, or the
-// input unchanged) so the caller can make further updates with a fresh
-// resourceVersion.
-func (ctl *controller) ensureSleepingLabel(ctx context.Context, providingPod *corev1.Pod, desired bool) (*corev1.Pod, error) {
-	logger := klog.FromContext(ctx)
-	desiredStr := strconv.FormatBool(desired)
-	if providingPod.Labels[api.SleepingLabelName] == desiredStr {
-		return providingPod, nil
-	}
-	updatedPod := providingPod.DeepCopy()
-	updatedPod.Labels = utils.MapSet(updatedPod.Labels, api.SleepingLabelName, desiredStr)
-	updStart := time.Now()
-	echo, err := ctl.coreclient.Pods(ctl.namespace).Update(ctx, updatedPod, metav1.UpdateOptions{
-		FieldManager: ControllerName})
-	updStartStr := updStart.Format(time.RFC3339Nano)
-	if err != nil {
-		return providingPod, fmt.Errorf("failed to revise sleeping label on server-providing Pod to %s (started %s): %w", desiredStr, updStartStr, err)
-	}
-	logger.V(2).Info("Updated sleeping label on server-providing Pod", "sleeping", desiredStr, "newResourceVersion", echo.ResourceVersion, "k8sCallStartTime", updStartStr)
-	return echo, nil
-}
-
 // removeISCRoutingLabels strips the given ISC selector labels from a bound
 // launcher Pod, updating iff any are present. Doing this before the instance is
 // put to sleep or deleted makes EPP drop the launcher from the InferencePool
@@ -1452,85 +1342,11 @@ func (ctl *controller) removeISCRoutingLabels(ctx context.Context, providingPod 
 
 var invalidPodRE = regexp.MustCompile(`^Pod "[a-z0-9.-]*" is invalid`)
 
-func (ctl *controller) enforceSleeperBudget(ctx context.Context, serverDat *serverData, requestingPod *corev1.Pod, sleeperLimit int) (error, bool) {
-	logger := klog.FromContext(ctx)
-	podOps := ctl.coreclient.Pods(ctl.namespace)
-	gonerNames := sets.New[string]() // names of deleted server-providing Pods
-	now := time.Now()
-	nameToAge := map[string]time.Duration{}
-	getAge := func(pod *corev1.Pod) time.Duration {
-		age, have := nameToAge[pod.Name]
-		if !have {
-			idx := slices.IndexFunc(pod.ManagedFields, func(mf metav1.ManagedFieldsEntry) bool {
-				return mf.Manager == ControllerName
-			})
-			if idx >= 0 {
-				age = now.Sub(pod.ManagedFields[idx].Time.Time)
-			} else {
-				age = now.Sub(pod.CreationTimestamp.Time)
-			}
-			nameToAge[pod.Name] = age
-		}
-		return age
-	}
-	comparePods := func(left, right *corev1.Pod) int {
-		leftAge := getAge(left)
-		rightAge := getAge(right)
-		switch {
-		case leftAge > rightAge:
-			return -1
-		case rightAge > leftAge:
-			return 1
-		default:
-			return strings.Compare(left.Name, right.Name)
-		}
-	}
-	for _, gpuIndex := range serverDat.GPUIndices { // enforce sleeper budget on this GPU
-		// This is really simple logic. Just pick some without preference.
-		// Recognize deletions done for the sake of other GPUs.
-		// TODO: better
-		key := requestingPod.Spec.NodeName + " " + gpuIndex
-		sleepingAnys, err := ctl.podInformer.GetIndexer().ByIndex(GPUIndexName, key)
-		if err != nil { // impossible
-			return err, false
-		}
-		sleepingPods, _ := utils.SliceMap(sleepingAnys, func(sleepingAny any) (*corev1.Pod, error) {
-			pod := sleepingAny.(*corev1.Pod)
-			if gonerNames.Has(pod.Name) {
-				return nil, io.EOF
-			}
-			return pod, nil
-		})
-		// Every existing server-providing Pod on this GPU must have a sleeping inference server,
-		// otherwise the scheduler and kubelet would not have assigned this GPU to the server-requesting Pod.
-		toGo := len(sleepingPods) - sleeperLimit
-		if toGo <= 0 {
-			continue
-		}
-		slices.SortFunc(sleepingPods, comparePods)
-		for idx, goner := range sleepingPods[:toGo] {
-			gonerNames.Insert(goner.Name)
-			delStart := time.Now()
-			err := podOps.Delete(ctx, goner.Name, metav1.DeleteOptions{
-				Preconditions:     &metav1.Preconditions{UID: &goner.UID, ResourceVersion: &goner.ResourceVersion},
-				PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
-			})
-			delStartStr := delStart.Format(time.RFC3339Nano)
-			if err == nil {
-				logger.V(2).Info("Deleted server-providing Pod with sleeping server, to respect sleeper-limit", "idx", idx, "total", len(sleepingPods), "limit", sleeperLimit, "name", goner.Name, "resourceVersion", goner.ResourceVersion, "k8sCallStartTime", delStartStr)
-			} else if apierrors.IsNotFound(err) || apierrors.IsGone(err) {
-				logger.V(2).Info("Server-providing Pod was concurrently deleted", "name", goner.Name, "k8sCallStartTime", delStartStr)
-			} else {
-				return fmt.Errorf("unable to delete server-providing Pod %s (RV=%s) (started %s): %w", goner.Name, goner.ResourceVersion, delStartStr, err), true
-			}
-		}
-	}
-	return nil, len(gonerNames) > 0
-}
-
-// launcherState is non-nil iff launcher-based.
+// bind binds the given launcher Pod to the given server-requesting Pod, for the
+// vLLM instance described by launcherState. It does not create or wake the
+// instance; the bound-provider path does that once notified of the binding.
 // Call only within `nodeItem.process`.
-func (ctl *controller) bind(ctx context.Context, serverDat *serverData, requestingPod, providingPod *corev1.Pod, launcherState *vllmInstanceState, skipWake bool) processResult {
+func (ctl *controller) bind(ctx context.Context, serverDat *serverData, requestingPod, providingPod *corev1.Pod, launcherState *vllmInstanceState) processResult {
 	logger := klog.FromContext(ctx)
 	providingPod = providingPod.DeepCopy()
 	providingPod.Annotations = utils.MapSet(providingPod.Annotations, requesterAnnotationKey, string(requestingPod.UID)+" "+requestingPod.Name)
@@ -1538,14 +1354,11 @@ func (ctl *controller) bind(ctx context.Context, serverDat *serverData, requesti
 		providingPod.Finalizers = append(providingPod.Finalizers, providerFinalizer)
 	}
 	providingPod.Labels = utils.MapSet(providingPod.Labels, api.DualLabelName, requestingPod.Name)
-	launcherBased := launcherState != nil
-	if launcherBased {
-		// Routing labels are applied later, once the instance is serving;
-		// validation runs now so misconfiguration surfaces before we mutate it.
-		problems := applyControllerMetadataToLauncherPod(providingPod, launcherState)
-		if len(problems) > 0 {
-			return ctl.ensureReqStatus(ctx, requestingPod, serverDat, problems...)
-		}
+	// Routing labels are applied later, once the instance is serving;
+	// validation runs now so misconfiguration surfaces before we mutate it.
+	problems := applyControllerMetadataToLauncherPod(providingPod, launcherState)
+	if len(problems) > 0 {
+		return ctl.ensureReqStatus(ctx, requestingPod, serverDat, problems...)
 	}
 	serverDat.Sleeping = nil
 	updStart := time.Now()
@@ -1555,33 +1368,9 @@ func (ctl *controller) bind(ctx context.Context, serverDat *serverData, requesti
 		return processResult{err: fmt.Errorf("failed to bind server-providing Pod %s (started %s): %w", providingPod.Name, updStartStr, err), retry: true}
 	}
 	serverDat.ProvidingPodName = providingPod.Name
-	if launcherBased {
-		commitInstanceState(serverDat, launcherState)
-		ctl.ensureDualityMetric(ctx, serverDat, requestingPod.Spec.NodeName, true)
-	}
+	commitInstanceState(serverDat, launcherState)
+	ctl.ensureDualityMetric(ctx, serverDat, requestingPod.Spec.NodeName, true)
 	logger.V(2).Info("Bound server-providing Pod", "name", providingPod.Name, "node", requestingPod.Spec.NodeName, "gpus", serverDat.GPUIDsStr, "newResourceVersion", echo.ResourceVersion, "instanceID", serverDat.InstanceID, "k8sCallStartTime", updStartStr)
-	var serverPort int32
-	// For launcher-based server-providing Pods, ServerPort is written when binding.
-	// For direct server-providing Pods, ServerPort is written (earlier) when
-	// constructing the server-providing Pod's spec in getNominalServerProvidingPod.
-	if launcherBased {
-		serverPort = launcherState.serverPort
-	} else {
-		_, serverPort, err = utils.GetInferenceServerContainerIndexAndPort(providingPod)
-		if err != nil { // Impossible, because such a providingPod would never be created by this controller
-			return processResult{err: fmt.Errorf("unable to wake up server because port not known: %w", err), retry: true}
-		}
-	}
-	if !skipWake {
-		// Reached only for direct providers (launcher binds skip the wake); wake
-		// and clear the sleeping label in a separate update.
-		if err = ctl.wakeUp(ctx, serverDat, requestingPod, providingPod, serverPort, "freshly-bound", nil); err != nil {
-			return processResult{err: err, retry: true}
-		}
-		if _, err = ctl.ensureSleepingLabel(ctx, providingPod, false); err != nil {
-			return processResult{err: err, retry: true}
-		}
-	}
 	return ctl.ensureReqState(ctx, requestingPod, serverDat, !slices.Contains(requestingPod.Finalizers, requesterFinalizer), false)
 }
 
@@ -1804,52 +1593,36 @@ func (item instanceGCItem) process(ctx context.Context, ctl *controller, nodeDat
 	return processResult{}
 }
 
-// Unbinds the given server-providing Pod.
-func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData, iscName string, nodeDat *nodeData, providingPod *corev1.Pod, launcherBased bool) error {
+// Unbinds the given launcher-based server-providing Pod.
+func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData, iscName string, nodeDat *nodeData, providingPod *corev1.Pod) error {
 	logger := klog.FromContext(ctx)
-	if launcherBased {
-		if err := recoverInstanceStateFromLauncherPod(serverDat, providingPod); err != nil {
-			return err
-		}
-		ctl.ensureDualityMetric(ctx, serverDat, nodeDat.NodeName, false)
-		// De-route before sleeping: drop the launcher from the InferencePool
-		// while the instance can still serve, the mirror of deferring label
-		// application until it is serving. Only needed here, where the launcher
-		// survives the unbind; a Pod being deleted is dropped by EPP via its
-		// DeletionTimestamp. Reassign providingPod for a fresh resourceVersion.
-		var err error
-		if providingPod, err = ctl.removeISCRoutingLabels(ctx, providingPod, serverDat.InstanceISCLabels); err != nil {
-			return err
-		}
+	if err := recoverInstanceStateFromLauncherPod(serverDat, providingPod); err != nil {
+		return err
+	}
+	ctl.ensureDualityMetric(ctx, serverDat, nodeDat.NodeName, false)
+	// De-route before sleeping: drop the launcher from the InferencePool
+	// while the instance can still serve, the mirror of deferring label
+	// application until it is serving. Only needed here, where the launcher
+	// survives the unbind; a Pod being deleted is dropped by EPP via its
+	// DeletionTimestamp. Reassign providingPod for a fresh resourceVersion.
+	var err error
+	if providingPod, err = ctl.removeISCRoutingLabels(ctx, providingPod, serverDat.InstanceISCLabels); err != nil {
+		return err
 	}
 	// A providingPod with no IP is not scheduled, so we know that it is not awake.
 	// If providingPod is stale then the update will fail.
 	if (serverDat.Sleeping == nil || !*(serverDat.Sleeping)) && providingPod.Status.PodIP != "" { // need to put to sleep
-		// For launcher-based instances, check if the instance is already obsolete
-		// (i.e. its InferenceServerConfig was updated since the instance was created).
+		// Check if the instance is already obsolete (i.e. its
+		// InferenceServerConfig was updated since the instance was created).
 		// If so, delete it from the launcher rather than putting it to sleep.
-		var iscNameRead string
-		var deletedFromLauncher bool
-		if launcherBased {
-			iscNameRead, deletedFromLauncher = ctl.maybeDeleteObsoleteInstance(ctx, serverDat, nodeDat, providingPod)
-			if iscName == "" && iscNameRead != "" {
-				iscName = iscNameRead
-			}
+		iscNameRead, deletedFromLauncher := ctl.maybeDeleteObsoleteInstance(ctx, serverDat, nodeDat, providingPod)
+		if iscName == "" && iscNameRead != "" {
+			iscName = iscNameRead
 		}
 		if deletedFromLauncher {
 			serverDat.Sleeping = ptr.To(true)
 		} else {
-			serverPort := serverDat.ServerPort
-			if !launcherBased {
-				if serverDat.NominalProvidingPod == nil {
-					var err error
-					_, serverPort, err = utils.GetInferenceServerContainerIndexAndPort(providingPod)
-					if err != nil { // Impossible, because such a providingPod would never be created by this controller
-						return fmt.Errorf("unable to put server to sleep because port not known: %w", err)
-					}
-				}
-			}
-			endpoint := fmt.Sprintf("%s:%d", providingPod.Status.PodIP, serverPort)
+			endpoint := fmt.Sprintf("%s:%d", providingPod.Status.PodIP, serverDat.ServerPort)
 			sleepURL := "http://" + endpoint + "/sleep"
 			_, err := doHTTP(ctx, "sleep", "POST", sleepURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, httpResultConsumer{})
 			if err != nil {
@@ -1908,6 +1681,30 @@ func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData,
 		logger.V(3).Info("Server-providing Pod remains unbound", "name", providingPod.Name, "resourceVersion", providingPod.ResourceVersion)
 	}
 	return nil
+}
+
+// deleteLeftoverDirectProvider requests deletion of a direct (not
+// launcher-based) server-providing Pod, which can only be left over from
+// before direct providers were retired. The caller has established that its
+// server-requesting Pod is gone or going away.
+func (ctl *controller) deleteLeftoverDirectProvider(ctx context.Context, providingPod *corev1.Pod) processResult {
+	logger := klog.FromContext(ctx)
+	delStart := time.Now()
+	err := ctl.coreclient.Pods(ctl.namespace).Delete(ctx, providingPod.Name, metav1.DeleteOptions{
+		Preconditions:     &metav1.Preconditions{UID: &providingPod.UID, ResourceVersion: &providingPod.ResourceVersion},
+		PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
+	})
+	delStartStr := delStart.Format(time.RFC3339Nano)
+	if err == nil {
+		logger.V(2).Info("Requested deletion of leftover direct server-providing Pod", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr)
+		return processResult{}
+	}
+	if apierrors.IsNotFound(err) || apierrors.IsGone(err) {
+		logger.V(2).Info("Leftover direct server-providing Pod is already gone", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr)
+		return processResult{}
+	}
+	logger.V(2).Info("Failed to delete leftover direct server-providing Pod", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr, "err", err.Error())
+	return processResult{err: fmt.Errorf("failed to delete leftover direct server-providing Pod %s (started %s): %w", providingPod.Name, delStartStr, err), retry: true}
 }
 
 // maybeDeleteObsoleteInstance checks whether the launcher-based instance is obsolete
@@ -1979,117 +1776,6 @@ func (ctl *controller) maybeDeleteObsoleteInstance(ctx context.Context, serverDa
 	logger.V(2).Info("Deleted obsolete instance during unbinding",
 		"instanceID", serverDat.InstanceID, "currentHash", currentHash, "iscName", iscName)
 	return iscName, true
-}
-
-// getNominalServerProvidingPod returns the nominal server-providing Pod,
-// which is cached in the serverData, computing the Pod if necessary.
-// This also ensures that the serverData fields NominalProvidingPod and NominalProvidingPodHash
-// have the right values.
-// Returns (NominalProvidingPod, NominalProvidingPodHash, error)
-func (serverDat *serverData) getNominalServerProvidingPod(ctx context.Context, reqPod *corev1.Pod, rawTmpl string, data api.ProviderData) (*corev1.Pod, string, error) {
-	logger := klog.FromContext(ctx)
-	if serverDat.NominalProvidingPod == nil {
-		logger.V(5).Info("Building server-providing pod from patch", "patch", rawTmpl)
-		tmpl, err := template.New("serverPatch").Option("missingkey=error").Parse(rawTmpl)
-		if err != nil {
-			return nil, "", fmt.Errorf("parse template: %w", err)
-		}
-		var buf bytes.Buffer
-		if err := tmpl.Execute(&buf, data); err != nil {
-			return nil, "", fmt.Errorf("failed to execute server patch template: %w", err)
-		}
-		renderedPatch := buf.Bytes()
-
-		patchJSON, err := yaml.YAMLToJSON(renderedPatch)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to convert server patch yaml to json: %w", err)
-		}
-
-		basePod := &corev1.Pod{
-			TypeMeta: reqPod.TypeMeta,
-			ObjectMeta: metav1.ObjectMeta{
-				Labels:    reqPod.Labels,
-				Namespace: reqPod.Namespace,
-			},
-			Spec: *utils.DeIndividualize(reqPod.Spec.DeepCopy()),
-		}
-		// marshal into json
-		baseJSON, err := json.Marshal(basePod)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to marshal server-requesting pod: %w", err)
-		}
-		logger.V(5).Info("Before StrategicMergePatch", "reqPodName", reqPod.Name, "baseJSON", baseJSON)
-		// apply strategic merge patch
-		modifiedJSON, err := strategicpatch.StrategicMergePatch(baseJSON, patchJSON, &corev1.Pod{})
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to apply server patch: %w", err)
-		}
-		hasher := sha256.New()
-		hasher.Write(modifiedJSON)
-		hasher.Write([]byte(";gpus="))
-		hasher.Write([]byte(*serverDat.GPUIndicesStr))
-		hasher.Write([]byte(";node="))
-		hasher.Write([]byte(reqPod.Spec.NodeName))
-		var modifiedHash [sha256.Size]byte
-		modifiedHashSl := hasher.Sum(modifiedHash[:0])
-		nominalHash := base64.RawStdEncoding.EncodeToString(modifiedHashSl)
-
-		logger.V(5).Info("Computed nominalHash", "nominalHash", nominalHash, "modifiedJSON", modifiedJSON, "gpus", *serverDat.GPUIndicesStr, "node", reqPod.Spec.NodeName)
-
-		var pod = &corev1.Pod{}
-		// Decode back into Pod.
-		// Use a real Kubernetes decoder that will complain about spurious fields,
-		// to catch common errors here (before sending to apiserver).
-		_, _, err = podDecoder.Decode(modifiedJSON, nil, pod)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to unmarshal patched pod: %w", err)
-		}
-
-		nodeSelector := pod.Spec.NodeSelector
-		if nodeSelector == nil {
-			nodeSelector = map[string]string{}
-			pod.Spec.NodeSelector = nodeSelector
-		}
-		nodeSelector["kubernetes.io/hostname"] = reqPod.Spec.NodeName
-
-		cIdx, serverPort, err := utils.GetInferenceServerContainerIndexAndPort(pod)
-		if err != nil {
-			return nil, "", err
-		}
-		serverDat.ServerPort = serverPort
-		isCtr := &pod.Spec.Containers[cIdx]
-
-		// ensure the value of CUDA_VISIBLE_DEVICES envar for the inference server container
-		if ev := utils.SliceGetByFeature(isCtr.Env, utils.EnvVarName, "CUDA_VISIBLE_DEVICES"); ev == nil {
-			isCtr.Env = append(isCtr.Env, corev1.EnvVar{
-				Name:  "CUDA_VISIBLE_DEVICES",
-				Value: *serverDat.GPUIndicesStr,
-			})
-		} else {
-			ev.Value = *serverDat.GPUIndicesStr
-		}
-
-		// set the inference server container's gpu limits and requests to zero to bypass the nvidia device plugin
-		if isCtr.Resources.Limits == nil {
-			isCtr.Resources.Limits = corev1.ResourceList{}
-		}
-		isCtr.Resources.Limits[corev1.ResourceName("nvidia.com/gpu")] = resource.Quantity{}
-		if isCtr.Resources.Requests == nil {
-			isCtr.Resources.Requests = corev1.ResourceList{}
-		}
-		isCtr.Resources.Requests[corev1.ResourceName("nvidia.com/gpu")] = resource.Quantity{}
-
-		pod.GenerateName = reqPod.Name + "-dual-"
-		pod.Finalizers = append(pod.Finalizers, providerFinalizer)
-		pod.Annotations = utils.MapSet(pod.Annotations, nominalHashAnnotationKey, nominalHash)
-		pod.Annotations[requesterAnnotationKey] = string(reqPod.UID) + " " + reqPod.Name
-		pod.Annotations[api.AcceleratorsAnnotationName] = *serverDat.GPUIDsStr
-		pod.Labels = utils.MapSet(pod.Labels, api.DualLabelName, reqPod.Name)
-		pod.Labels[api.SleepingLabelName] = "false"
-		serverDat.NominalProvidingPod = pod
-		serverDat.NominalProvidingPodHash = nominalHash
-	}
-	return serverDat.NominalProvidingPod, serverDat.NominalProvidingPodHash, nil
 }
 
 // reducedContainerState is the subset of `corev1.ContainerState` that we want to log
@@ -2226,10 +1912,6 @@ func (ctl *controller) ensureReqState(ctx context.Context, requestingPod *corev1
 	return processResult{err: err, retry: err != nil}
 }
 
-var coreScheme *k8sruntime.Scheme
-var codecFactory k8sserializer.CodecFactory
-var podDecoder k8sruntime.Decoder
-
 func findInstanceState(insts []InstanceState, instanceID string) (*InstanceState, bool) {
 	for idx := range insts {
 		if insts[idx].InstanceID == instanceID {
@@ -2336,16 +2018,6 @@ func (ctl *controller) syncLauncherInstances(ctx context.Context, nodeDat *nodeD
 	}, nil, false
 }
 
-func init() {
-	coreScheme = k8sruntime.NewScheme()
-	err := corev1.AddToScheme(coreScheme)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Failed to corev1.AddToScheme: "+err.Error())
-	}
-	codecFactory = k8sserializer.NewCodecFactory(coreScheme, k8sserializer.EnableStrict)
-	podDecoder = codecFactory.UniversalDecoder(corev1.SchemeGroupVersion)
-}
-
 var myHTTPClient = &http.Client{
 	Timeout: 30 * time.Second,
 }
@@ -2440,26 +2112,6 @@ func getGPUUUIDs(ctx context.Context, httpLatencySecsHistograms ObserverCube, ur
 	var uuids []string
 	_, err := doHTTP(ctx, "get_gpu_uuids", "GET", url, nil, httpLatencySecsHistograms, nil, httpResultConsumer{json: &uuids})
 	return uuids, err
-}
-
-// findGPUIndices maps GPU UUIDs to GPU indices.
-// This func will be moved into the launcher in milestone 3
-func (ctl *controller) mapToGPUIndices(nodeName string, gpuUUIDs []string) ([]string, error) {
-	gpuMapPtr := ctl.gpuMap.Load()
-	if gpuMapPtr == nil {
-		return nil, fmt.Errorf("GPU map ConfigMap %s is not available", GPUMapName)
-	}
-	indices, errs := utils.SliceMap(gpuUUIDs, func(uuid string) (string, error) {
-		loc, have := (*gpuMapPtr)[uuid]
-		if !have {
-			return "", fmt.Errorf("UUID %s is not known", uuid)
-		} else if loc.Node != nodeName {
-			return "", fmt.Errorf("UUID %s is on Node %s, not %s", uuid, loc.Node, nodeName)
-		} else {
-			return strconv.FormatUint(uint64(loc.Index), 10), nil
-		}
-	})
-	return indices, errors.Join(errs...)
 }
 
 func TimePtrToStringPtr(tp *metav1.Time) *string {

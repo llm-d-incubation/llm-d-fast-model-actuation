@@ -18,22 +18,18 @@ package dualpods
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	apitypes "k8s.io/apimachinery/pkg/types"
@@ -53,7 +49,6 @@ import (
 	"github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/api"
 	ctlrcommon "github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/controller/common"
 	genctlr "github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/controller/generic"
-	"github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/controller/utils"
 	fmainformers "github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/generated/informers/externalversions"
 	fmalisters "github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/generated/listers/fma/v1alpha1"
 )
@@ -62,45 +57,31 @@ import (
 
 // The controller works in the context of one Kubernetes API namespace.
 
-// A Pod is a server-requesting Pod if it has the server patch annotation.
+// A Pod is a server-requesting Pod if it has the InferenceServerConfig annotation
+// (or the retired server patch annotation, which only draws an error report).
 // A Pod is a bound server-providing Pod if it has an annotation
 // with the name "dual-pods.llm-d.ai/requester"; the annotation's value should
 // be `requestingPod.UID + " " + requestingPod.Name`.
-// A Pod is an unbound server-providing Pod if it (1) is not bound and
-// (2) has an annotation
-// with name "dual-pods.llm-d.ai/nominal", whose value should be the base64 encoding
-// of the SHA-256 hash of bytes that are characteristic of the nominal server-providing Pod
-// (including node, GPUs; excluding its name, this annotation, and the identity of the server-requesting Pod).
+// Every server-providing Pod is a launcher, which hosts vLLM instances;
+// an unbound launcher may hold sleeping instances.
 // This API object metadata is the hard state about binding.
 
-// A bound server-providing Pod normally has an awake inference server,
-// with possible exceptions during startup, shutdown, binding, and unbinding.
-// An unbound server-providing Pod has an inference server that is sleeping.
-
-// The controller includes its finalizer when creating a bound server-providing Pod,
+// The controller adds its finalizer when binding a server-providing Pod,
 // and removes it when unbinding or recognizing the exogenous deletion of a server-providing Pod.
 
-// At this interim stage of development, the controller does not request
-// deletion of any server-providing Pod. Nor does the controller ever try to bind
-// one that is unbound; they are only created in the bound state.
-
-// There are three types of item in the controller's work queue.
-// One is a reference to the gpu-map ConfigMap.
-
-// The second type of queue item is a reference to a Node.
-// The are two types for an item on a Node:
+// Apart from the sentinels used to detect processing of the initial batch,
+// every item in the controller's work queue is a reference to a Node.
+// There are three types of item on a Node:
 // 1) A reference to an inference server.
 // This reference carries the inference server's UID and the name
 // of the server-requesting Pod.
 // An inference server's UID is the UID of the server-requesting Pod.
 // 2) A reference to an unbound launcher-based server-providing Pod.
-
-// The third type of queue item is a reference to an InferenceServerConfig.
+// 3) A reference to an InferenceServerConfig.
 // It is enqueued when an ISC's spec changes, to trigger cleanup of any
 // sleeping launcher instances whose configuration is now obsolete.
 
 const requesterAnnotationKey = "dual-pods.llm-d.ai/requester"
-const nominalHashAnnotationKey = "dual-pods.llm-d.ai/nominal"
 const launcherInstanceIDAnnotationKey = "dual-pods.llm-d.ai/instance-id"
 const launcherServerPortAnnotationKey = "dual-pods.llm-d.ai/server-port"
 const launcherVllmConfigAnnotationKey = "dual-pods.llm-d.ai/vllm-config"
@@ -118,49 +99,9 @@ const requesterFinalizer = "dual-pods.llm-d.ai/requester"
 
 const ControllerName = "dual-pods-controller"
 
-// GPUMapName is the name of the ConfigMap(s) parsed to discover the mapping from GPU UUID to location.
-// Namespace is the focus namespace.
-// Every data item in the ConfigMap is expected to have a name that is the name of a Node
-// and a value that is JSON for a map from UUID to index.
-const GPUMapName = "gpu-map"
-
-const GPUIndexName = "gpu"
 const controllerQueuePerItemRetryMaxDelay = 20 * time.Second
 
-func GPUIndexFunc(obj any) ([]string, error) {
-	pod := obj.(*corev1.Pod)
-	if len(pod.Annotations[nominalHashAnnotationKey]) == 0 || pod.Spec.NodeName == "" {
-		return []string{}, nil
-	}
-	isIdx, err := utils.GetInferenceServerContainerIndex(pod)
-	if err != nil {
-		return []string{}, nil
-	}
-	isCtr := &pod.Spec.Containers[isIdx]
-	ev := utils.SliceGetByFeature(isCtr.Env, utils.EnvVarName, "CUDA_VISIBLE_DEVICES")
-	if ev == nil || len(ev.Value) == 0 {
-		return []string{}, nil
-	}
-	visibleParts := strings.Split(ev.Value, ",")
-	keys, _ := utils.SliceMap(visibleParts, func(gpu string) (string, error) {
-		return pod.Spec.NodeName + " " + strings.Trim(gpu, " "), nil
-	})
-	return keys, nil
-}
-
-const nominalHashIndexName = "nominal"
-
-func nominalHashIndexFunc(obj any) ([]string, error) {
-	pod := obj.(*corev1.Pod)
-	nominalHash := pod.Annotations[nominalHashAnnotationKey]
-	if len(nominalHash) == 0 {
-		return []string{}, nil
-	}
-	return []string{nominalHash}, nil
-}
-
 type ControllerConfig struct {
-	SleeperLimit                            int
 	NumWorkers                              int
 	DebugAcceleratorMemory                  bool
 	GlobalAcceleratorSleepingMemoryLimitMiB int64
@@ -169,8 +110,6 @@ type ControllerConfig struct {
 type Controller interface {
 	Start(context.Context) error
 }
-
-const sentinelNS = "Senti Nel"
 
 const nodeNameLabel = "node"
 
@@ -301,8 +240,6 @@ func (config ControllerConfig) NewController(
 		namespace:                 namespace,
 		podInformer:               corev1PreInformers.Pods().Informer(),
 		podLister:                 corev1PreInformers.Pods().Lister(),
-		cmInformer:                corev1PreInformers.ConfigMaps().Informer(),
-		cmLister:                  corev1PreInformers.ConfigMaps().Lister(),
 		nodeInformer:              corev1PreInformers.Nodes().Informer(),
 		nodeLister:                corev1PreInformers.Nodes().Lister(),
 		iscInformer:               fmaInformerFactory.Fma().V1alpha1().InferenceServerConfigs().Informer(),
@@ -310,7 +247,6 @@ func (config ControllerConfig) NewController(
 		lcInformer:                fmaInformerFactory.Fma().V1alpha1().LauncherConfigs().Informer(),
 		lcLister:                  fmaInformerFactory.Fma().V1alpha1().LauncherConfigs().Lister(),
 		httpLatencySecsHistograms: httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"exported_namespace": namespace}),
-		sleeperLimit:              config.SleeperLimit,
 		debugAccelMemory:          config.DebugAcceleratorMemory || config.GlobalAcceleratorSleepingMemoryLimitMiB < math.MaxInt64,
 		accelMemoryLimitMiB:       config.GlobalAcceleratorSleepingMemoryLimitMiB,
 		nodeNameToData:            map[string]*nodeData{},
@@ -321,21 +257,17 @@ func (config ControllerConfig) NewController(
 		inferenceServerConfigIndexName: inferenceServerConfigIndexFunc,
 		launcherConfigHashIndexName:    launcherConfigHashIndexFunc,
 		requesterIndexName:             requesterIndexFunc,
-		nodeNameIndexName:              nodeNameIndexFunc,
-		nominalHashIndexName:           nominalHashIndexFunc,
-		GPUIndexName:                   GPUIndexFunc})
+		nodeNameIndexName:              nodeNameIndexFunc})
 	if err != nil { //impossible
 		return nil, err
 	}
 	ctl.KnowsProcessedSync = genctlr.NewKnowsProcessedSync(ControllerName, config.NumWorkers, ctl.process,
 		func(distinguisher int) queueItem {
-			return cmItem{ObjectName: cache.ObjectName{Name: strconv.FormatInt(int64(distinguisher), 10), Namespace: sentinelNS}}
+			return sentinelItem{Distinguisher: distinguisher}
 		},
 		func(qi queueItem) bool {
-			if cm, ok := qi.(cmItem); ok {
-				return cm.Namespace == sentinelNS
-			}
-			return false
+			_, ok := qi.(sentinelItem)
+			return ok
 		},
 		func(ctx context.Context) {
 			logger := klog.FromContext(ctx)
@@ -343,10 +275,6 @@ func (config ControllerConfig) NewController(
 		})
 
 	_, err = ctl.podInformer.AddEventHandler(ctl)
-	if err != nil {
-		panic(err)
-	}
-	_, err = ctl.cmInformer.AddEventHandler(ctl)
 	if err != nil {
 		panic(err)
 	}
@@ -371,8 +299,6 @@ type controller struct {
 
 	podInformer  cache.SharedIndexInformer
 	podLister    corev1listers.PodLister
-	cmInformer   cache.SharedIndexInformer
-	cmLister     corev1listers.ConfigMapLister
 	nodeInformer cache.SharedIndexInformer
 	nodeLister   corev1listers.NodeLister
 	iscInformer  cache.SharedIndexInformer
@@ -384,12 +310,8 @@ type controller struct {
 	// Histogram vector, labels needing values are: purpose, method, isc_name, status_code
 	httpLatencySecsHistograms prometheus.ObserverVec
 
-	sleeperLimit        int
 	debugAccelMemory    bool
 	accelMemoryLimitMiB int64
-
-	// gpuMaps maps GPU UUID to GpuLocation
-	gpuMap atomic.Pointer[map[string]GpuLocation]
 
 	mutex sync.Mutex
 
@@ -397,11 +319,6 @@ type controller struct {
 }
 
 var _ Controller = &controller{}
-
-type GpuLocation struct {
-	Node  string
-	Index uint
-}
 
 // nodeData is the root of data specific to a node.
 type nodeData struct {
@@ -451,15 +368,11 @@ type processResult struct {
 
 // Internal state about an inference server
 type serverData struct {
-	RequestingPodName       string
-	NominalProvidingPod     *corev1.Pod
-	NominalProvidingPodHash string
+	RequestingPodName string
 
 	// ServerPort is where the inference server listens.
-	// For direct (non-launcher-based) providers it is derived from
-	// NominalProvidingPod. For launcher-based providers it is written by
-	// commitInstanceState (on fresh bind) or recoverInstanceStateFromLauncherPod
-	// (on controller-restart recovery).
+	// It is written by commitInstanceState (on fresh bind) or
+	// recoverInstanceStateFromLauncherPod (on controller-restart recovery).
 	ServerPort int32
 
 	// UUIDs of the server's GPUs
@@ -467,9 +380,6 @@ type serverData struct {
 
 	// Comma-separated list of GPU UUIDs
 	GPUIDsStr *string
-
-	GPUIndices    []string
-	GPUIndicesStr *string
 
 	// True if at any time a launcher was sought but not found
 	NeededNewLauncher bool
@@ -490,10 +400,10 @@ type serverData struct {
 	InstanceISCLabels      map[string]string
 	InstanceISCAnnotations map[string]string
 
-	InstanceKnownToExist bool // meaningful only for launcher-based providers
+	InstanceKnownToExist bool
 
 	// LabelsApplied is true iff the ISC-provided labels and annotations have
-	// been written to the bound launcher Pod. Launcher-based providers only.
+	// been written to the bound launcher Pod.
 	LabelsApplied bool
 
 	DualityMetricAsserted bool
@@ -552,8 +462,10 @@ type queueItem interface {
 	process(ctx context.Context, ctl *controller) (error, bool)
 }
 
-type cmItem struct {
-	cache.ObjectName
+// sentinelItem marks the end of the initial batch of queue items
+// (see genctlr.KnowsProcessedSync). It is never processed.
+type sentinelItem struct {
+	Distinguisher int
 }
 
 type infSvrItem struct {
@@ -596,9 +508,14 @@ const (
 // - server-requesting Pods,
 // - bound server-providing Pods,
 // - unbound launcher-based server-providing Pods.
-// The controller doesn't care about unbound direct providers and other Pods.
+// The controller doesn't care about other Pods.
+// Pods with the retired server patch annotation count as server-requesting Pods
+// so that the controller can report that they are not supported.
 func careAbout(pod *corev1.Pod) (item infSvrItem, it infSvrItemType) {
-	if len(pod.Annotations[api.ServerPatchAnnotationName]) > 0 || len(pod.Annotations[api.InferenceServerConfigAnnotationName]) > 0 {
+	_, hasPatch := pod.Annotations[api.ServerPatchAnnotationName]
+	_, hasConfig := pod.Annotations[api.InferenceServerConfigAnnotationName]
+	// Empty values still identify requesters so reconciliation can report errors.
+	if hasPatch || hasConfig {
 		return infSvrItem{pod.UID, pod.Name}, infSvrItemRequester
 	}
 	requesterStr := pod.Annotations[requesterAnnotationKey]
@@ -706,15 +623,6 @@ func (ctl *controller) OnAdd(obj any, isInInitialList bool) {
 		ctl.enqueueInfSvrItemsByISC(typed, isInInitialList)
 	case *fmav1alpha1.LauncherConfig:
 		ctl.enqueueInfSvrItemsByLauncherConfig(typed, isInInitialList)
-	case *corev1.ConfigMap:
-		if typed.Name != GPUMapName {
-			ctl.enqueueLogger.V(5).Info("Ignoring ConfigMap that is not the GPU map", "ref", cache.MetaObjectToName(typed))
-			return
-		} else {
-			item := cmItem{cache.MetaObjectToName(typed)}
-			ctl.enqueueLogger.V(5).Info("Enqueuing ConfigMap reference due to notification of add", "item", item, "isInInitialList", isInInitialList, "resourceVersion", typed.ResourceVersion)
-			ctl.Queue.Add(item)
-		}
 	default:
 		ctl.enqueueLogger.Error(nil, "Notified of add of unexpected type of object", "type", fmt.Sprintf("%T", obj))
 		return
@@ -779,15 +687,6 @@ func (ctl *controller) OnUpdate(prev, obj any) {
 			return
 		}
 		ctl.enqueueInfSvrItemsByLauncherConfig(typed, false)
-	case *corev1.ConfigMap:
-		if typed.Name != GPUMapName {
-			ctl.enqueueLogger.V(5).Info("Ignoring ConfigMap that is not the GPU map", "ref", cache.MetaObjectToName(typed))
-			return
-		} else {
-			item := cmItem{cache.MetaObjectToName(typed)}
-			ctl.enqueueLogger.V(5).Info("Enqueuing ConfigMap reference due to notification of update", "item", item, "resourceVersion", typed.ResourceVersion)
-			ctl.Queue.Add(item)
-		}
 	default:
 		ctl.enqueueLogger.Error(nil, "Notified of update of unexpected type of object", "type", fmt.Sprintf("%T", obj))
 		return
@@ -878,15 +777,6 @@ func (ctl *controller) OnDelete(obj any) {
 		ctl.enqueueInfSvrItemsByISC(typed, false)
 	case *fmav1alpha1.LauncherConfig:
 		ctl.enqueueInfSvrItemsByLauncherConfig(typed, false)
-	case *corev1.ConfigMap:
-		if typed.Name != GPUMapName {
-			ctl.enqueueLogger.V(5).Info("Ignoring ConfigMap that is not the GPU map", "ref", cache.MetaObjectToName(typed))
-			return
-		} else {
-			item := cmItem{cache.MetaObjectToName(typed)}
-			ctl.enqueueLogger.V(5).Info("Enqueuing ConfigMap reference due to notification of delete", "item", item, "resourceVersion", typed.ResourceVersion)
-			ctl.Queue.Add(item)
-		}
 	default:
 		ctl.enqueueLogger.Error(nil, "Notified of delete of unexpected type of object", "type", fmt.Sprintf("%T", obj))
 		return
@@ -904,7 +794,7 @@ func getProviderNodeName(pod *corev1.Pod) (string, error) {
 func (ctl *controller) Start(ctx context.Context) error {
 	ctl.eventBroadcaster.StartRecordingToSink(&coreclient.EventSinkImpl{Interface: ctl.coreclient.Events("")})
 	context.AfterFunc(ctx, ctl.eventBroadcaster.Shutdown)
-	if !cache.WaitForNamedCacheSync(ControllerName, ctx.Done(), ctl.cmInformer.HasSynced, ctl.podInformer.HasSynced, ctl.nodeInformer.HasSynced, ctl.iscInformer.HasSynced, ctl.lcInformer.HasSynced) {
+	if !cache.WaitForNamedCacheSync(ControllerName, ctx.Done(), ctl.podInformer.HasSynced, ctl.nodeInformer.HasSynced, ctl.iscInformer.HasSynced, ctl.lcInformer.HasSynced) {
 		return fmt.Errorf("caches not synced before end of Start context")
 	}
 	err := ctl.StartWorkers(ctx)
@@ -920,41 +810,8 @@ func (ctl *controller) process(ctx context.Context, item queueItem) (error, bool
 	return item.process(ctx, ctl)
 }
 
-func (item cmItem) process(ctx context.Context, ctl *controller) (error, bool) {
-	logger := klog.FromContext(ctx)
-	cm, err := ctl.coreclient.ConfigMaps(item.Namespace).Get(ctx, item.Name, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			ctl.gpuMap.Store(nil)
-			return err, false
-		}
-		return err, true
-	}
-	oldMap := ctl.gpuMap.Load()
-	newMap := map[string]GpuLocation{}
-	nodeCount := 0
-	additions := 0
-	for nodeName, mapStr := range cm.Data {
-		var newNodesMap map[string]uint
-		err = json.Unmarshal([]byte(mapStr), &newNodesMap)
-		if err != nil {
-			logger.Error(err, "A GPU map entry failed to parse as JSON", "nodeName", nodeName)
-			continue
-		}
-		for uuid, index := range newNodesMap {
-			newLoc := GpuLocation{Node: nodeName, Index: index}
-			if oldMap == nil || (*oldMap)[uuid] != newLoc {
-				additions++
-			}
-			newMap[uuid] = newLoc
-		}
-		nodeCount += 1
-	}
-	logger.V(1).Info("Parsed GPU map", "numNodes", nodeCount, "numGPUs", len(newMap), "additions", additions)
-	ctl.gpuMap.Store(&newMap)
-	if additions > 0 {
-		ctl.enqueueRequesters(ctx)
-	}
+func (item sentinelItem) process(ctx context.Context, ctl *controller) (error, bool) {
+	// Never called: KnowsProcessedSync consumes sentinels before processing.
 	return nil, false
 }
 
@@ -964,24 +821,6 @@ func (ctl *controller) enqueueInstanceGCItemsForISC(iscName string) {
 	for nodeName, nodeDat := range ctl.nodeNameToData {
 		nodeDat.add(instanceGCItem{ISCName: iscName})
 		ctl.Queue.Add(nodeItem{nodeName})
-	}
-}
-
-func (ctl *controller) enqueueRequesters(ctx context.Context) {
-	ctl.mutex.Lock()
-	defer ctl.mutex.Unlock()
-	logger := klog.FromContext(ctx)
-	for nodeName, nodeDat := range ctl.nodeNameToData {
-		var some bool
-		for infSvrUID, serverDat := range nodeDat.InferenceServers {
-			item := infSvrItem{infSvrUID, serverDat.RequestingPodName}
-			logger.V(5).Info("Enqueuing inference server because of change to GPU map", "node", nodeName, "item", item)
-			nodeDat.add(item)
-			some = true
-		}
-		if some {
-			ctl.Queue.Add(nodeItem{nodeName})
-		}
 	}
 }
 

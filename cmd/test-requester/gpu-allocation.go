@@ -33,8 +33,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 
-	dpctlr "github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/controller/dual-pods"
-
 	"k8s.io/klog/v2"
 )
 
@@ -68,6 +66,12 @@ func visibleGPUFilter() (sets.Set[string], bool) {
 // This code maintains a ConfigMap named "gpu-allocs" that holds the current test allocations
 // of GPUs. The data of this ConfigMap is a map from GPU UID to the JSON marshaling of a GPUHolder.
 
+// gpuMapName is the name of the test fixture ConfigMap that describes the
+// (simulated) GPUs of each Node. Every data item has a name that is the name
+// of a Node and a value that is JSON for a map from GPU UUID to index.
+// The test launcher's mock GPU discovery reads the same ConfigMap.
+const gpuMapName = "gpu-map"
+
 // gpuMap maps node name to nodeGPUMap
 type gpuMap map[string]nodeGPUMap
 
@@ -84,7 +88,7 @@ type GPUHolder struct {
 type GPUAllocMap map[string]GPUHolder
 
 func getGPUMap(ctx context.Context, cmClient corev1client.ConfigMapInterface) (gpuMap, error) {
-	cm, err := cmClient.Get(ctx, dpctlr.GPUMapName, metav1.GetOptions{})
+	cm, err := cmClient.Get(ctx, gpuMapName, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve gpu-map ConfigMap: %w", err)
 	}
