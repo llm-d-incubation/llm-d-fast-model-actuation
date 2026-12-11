@@ -41,7 +41,6 @@ import (
 
 func main() {
 	config := dpctlr.ControllerConfig{
-		SleeperLimit:                            1,
 		NumWorkers:                              2,
 		DebugAcceleratorMemory:                  false,
 		GlobalAcceleratorSleepingMemoryLimitMiB: math.MaxInt64,
@@ -52,7 +51,6 @@ func main() {
 
 	klog.InitFlags(flag.CommandLine)
 	pflag.CommandLine.AddGoFlagSet(flag.CommandLine)
-	pflag.CommandLine.IntVar(&config.SleeperLimit, "sleeper-limit", config.SleeperLimit, "limit on number of sleeping inference servers per GPU")
 	pflag.CommandLine.IntVar(&config.NumWorkers, "num-workers", config.NumWorkers, "number of queue worker goroutines")
 	pflag.CommandLine.BoolVar(&config.DebugAcceleratorMemory, "debug-accelerator-memory", config.DebugAcceleratorMemory, "whether to check accelerator memory usage before wake-up")
 	pflag.CommandLine.Int64Var(&config.GlobalAcceleratorSleepingMemoryLimitMiB, "global-accelerator-sleeping-memory-limit", config.GlobalAcceleratorSleepingMemoryLimitMiB, "limit on memory usage allowed at /wake_up, for each GPU regardless of workload")

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
-# This script draws most of its inspiration and content from: https://github.com/llm-d-incubation/llm-d-fast-model-actuation/blob/main/test/e2e/run.sh
+# This script draws most of its inspiration and content from the former
+# direct-provider e2e test (test/e2e/run.sh, since removed along with direct providers).
 # It enables the launching of a kind cluster and loading of images within it
 # to run the benchmark for fast model actuation Go modules.
 

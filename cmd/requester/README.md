@@ -1,9 +1,6 @@
 This document describes the requester and shows how to exercise it with the
-dual-pods controller in a local k8s environment, using model
-`ibm-granite/granite-3.3-2b-instruct` cached on local PV in the cluster.
-The example here uses a direct provider, and this functionality is planned to
-eventually be deprecated because using launchers is now the focus of our
-attention.
+dual-pods controller and a launcher in a GPU-bearing Kubernetes cluster,
+using model `ibm-granite/granite-3.3-2b-instruct`.
 
 ## Requester Overview
 
@@ -56,7 +53,7 @@ Besides the klog flags, which `--help` lists:
 
 ## Local Testing
 
-Build and push the requester container image (use your favorate
+Build and push the requester container image (use your favorite
 `CONTAINER_IMG_REG`) with a command like the following. You can omit
 the `TARGETARCH` if the runtime ISA matches your build time ISA.
 
@@ -71,6 +68,14 @@ Build the dual-pods controller image.
 make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG
 ```
 
+Build and push the launcher image for an amd64 cluster. The
+`build-launcher` target builds only for `linux/amd64`; for an arm64
+cluster, use the multi-platform command in the note below.
+
+```shell
+make build-launcher push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=latest
+```
+
 **NOTE**: The instructions here are about local testing. To build and
   publish images for others to use the following commands, with
   judicious choices for the shell variables therein.
@@ -78,16 +83,12 @@ make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG
 ```shell
 make build-and-push-requester CONTAINER_IMG_REG=$CONTAINER_IMG_REG REQUESTER_IMG_TAG=$YOUR_DESIRED_TAG
 
+make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=$YOUR_DESIRED_TAG
+
 make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG IMAGE_TAG=$YOUR_DESIRED_TAG
 ```
 
 **END OF NOTE**
-
-Run the script to populate the `gpu-map` ConfigMap.
-
-```shell
-scripts/ensure-nodes-mapped.sh
-```
 
 Instantiate the Helm chart for the FMA controllers. This deploys both the dual-pods controller and the launcher-populator by default. Specify the tag produced by the build above. Specify the name of the ClusterRole to use for Node get/list/watch authorization, or omit if not needed.
 
@@ -106,6 +107,74 @@ helm upgrade --install fma charts/fma-controllers \
   --set global.imageTag="9010ece" \
   --set global.nodeViewClusterRole=vcp-node-viewer \
   --set launcherPopulator.enabled=false
+```
+
+Create a ServiceAccount for the launcher Pods. The launcher Pod's
+`state-change-reflector` sidecar (added by the dual-pods controller) reads and
+patches its own Pod.
+
+```shell
+kubectl create sa example-launcher
+kubectl create role example-launcher --verb=get,patch --resource=pods
+kubectl create rolebinding example-launcher --role=example-launcher --serviceaccount="$(kubectl get sa default -o jsonpath='{.metadata.namespace}')":example-launcher
+```
+
+Create a `LauncherConfig` and an `InferenceServerConfig` (see [the dual-pods
+design](../../docs/dual-pods.md#launcher-based-pods) for the meaning of these
+settings).
+
+```shell
+kubectl apply -f - <<EOF
+apiVersion: fma.llm-d.ai/v1alpha1
+kind: LauncherConfig
+metadata:
+  name: my-launcher-config
+spec:
+  maxInstances: 2
+  inferencePorts:
+  - 8005
+  - 8006
+  podTemplate:
+    spec:
+      serviceAccountName: example-launcher
+      containers:
+        - name: inference-server
+          image: ${CONTAINER_IMG_REG}/launcher:latest
+          imagePullPolicy: Always
+          command:
+          - /app/launcher.py
+          - --log-level=info
+          env:
+          - name: HF_HOME
+            value: "/tmp"
+          - name: VLLM_CACHE_ROOT
+            value: "/tmp"
+          - name: FLASHINFER_WORKSPACE_BASE
+            value: "/tmp"
+          - name: TRITON_CACHE_DIR
+            value: "/tmp"
+          - name: XDG_CACHE_HOME
+            value: "/tmp"
+          - name: XDG_CONFIG_HOME
+            value: "/tmp"
+---
+apiVersion: fma.llm-d.ai/v1alpha1
+kind: InferenceServerConfig
+metadata:
+  name: my-is-config
+spec:
+  modelServerConfig:
+    options: >-
+      --model ibm-granite/granite-3.3-2b-instruct
+      --enable-sleep-mode
+      --max-model-len=32768
+    env_vars:
+      VLLM_SERVER_DEV_MODE: "1"
+    labels:
+      model-reg: ibm-granite
+      model-repo: granite-3.3-2b-instruct
+  launcherConfigName: my-launcher-config
+EOF
 ```
 
 Create a ReplicaSet of 1 server-requesting Pod.
@@ -127,40 +196,10 @@ spec:
         app: dp-example
       annotations:
         dual-pods.llm-d.ai/admin-port: "8081"
-        dual-pods.llm-d.ai/server-patch: |
-          metadata:
-            labels: {
-              "model-reg": "ibm-granite",
-              "model-repo": "granite-3.3-2b-instruct",
-              "app": null}
-          spec:
-            containers:
-            - name: inference-server
-              image: docker.io/vllm/vllm-openai:v0.31.0
-              imagePullPolicy: IfNotPresent
-              command:
-              - vllm
-              - serve
-              - --port=8000
-              - --model=ibm-granite/granite-3.3-2b-instruct
-              - --max-model-len=32768
-              resources:
-                limits:
-                  cpu: "2"
-                  memory: 6Gi
-              readinessProbe:
-                httpGet:
-                  path: /health
-                  port: 8000
-                initialDelaySeconds: 60
-                periodSeconds: 5
+        dual-pods.llm-d.ai/inference-server-config: my-is-config
     spec:
       containers:
         - name: inference-server
-          command:
-          - /app/requester
-          - --logtostderr=false
-          - --log_file=/tmp/requester.log
           image: ${CONTAINER_IMG_REG}/requester:latest
           imagePullPolicy: Always
           ports:
@@ -184,216 +223,64 @@ spec:
 EOF
 ```
 
-Or, if you had caching working, something like the following.
+Check the allocated GPU, by asking the requester's SPI server.
 
 ```shell
-kubectl apply -f - <<EOF
-apiVersion: apps/v1
-kind: ReplicaSet
-metadata:
-  name: my-request
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: dp-example
-  template:
-    metadata:
-      labels:
-        app: dp-example
-      annotations:
-        dual-pods.llm-d.ai/admin-port: "8081"
-        dual-pods.llm-d.ai/server-patch: |
-          metadata:
-            labels: {
-              "model-reg": "ibm-granite",
-              "model-repo": "granite-3.3-2b-instruct",
-              "app": null}
-          spec:
-            containers:
-            - name: inference-server
-              image: docker.io/vllm/vllm-openai:v0.31.0
-              imagePullPolicy: IfNotPresent
-              command:
-              - vllm
-              - serve
-              - --port=8000
-              - /pvcs/local/vcp/hf/models--ibm-granite--granite-3.3-2b-instruct/snapshots/707f574c62054322f6b5b04b6d075f0a8f05e0f0
-              - --max-model-len=32768
-              env:
-              - name: VLLM_CACHE_ROOT
-                value: /pvcs/shared/vcp/vllm
-              resources:
-                limits:
-                  cpu: "2"
-                  memory: 6Gi
-              readinessProbe:
-                httpGet:
-                  path: /health
-                  port: 8000
-                initialDelaySeconds: 60
-                periodSeconds: 5
-              volumeMounts:
-              - name: local
-                readOnly: true
-                mountPath: /pvcs/local
-                subPath: vcp-mspreitz
-              - name: shared
-                mountPath: /pvcs/shared
-            volumes:
-            - name: local
-              persistentVolumeClaim:
-                claimName: vcp-local-{{ .NodeName }}
-    spec:
-      containers:
-        - name: inference-server
-          image: ${CONTAINER_IMG_REG}/requester:latest
-          imagePullPolicy: Always
-          ports:
-          - name: probes
-            containerPort: 8080
-          - name: spi
-            containerPort: 8081
-          - name: proxy
-            containerPort: 8082
-          readinessProbe:
-            httpGet:
-              path: /ready
-              port: 8080
-            initialDelaySeconds: 2
-            periodSeconds: 5
-          resources:
-            limits:
-              nvidia.com/gpu: "1"
-              cpu: "1"
-              memory: 250Mi
-      volumes:
-      - name: shared
-        persistentVolumeClaim:
-          claimName: vcp-cephfs-shared
-EOF
+REQ_POD=$(kubectl get pods -l app=dp-example -o jsonpath='{.items[0].metadata.name}')
+REQ_IP=$(kubectl get pod $REQ_POD -o jsonpath='{.status.podIP}')
+curl $REQ_IP:8081/v1/dual-pods/accelerators
 ```
 
-Check the allocated GPU.
-```console
-$ kubectl get po -o wide
-NAME                          READY   STATUS              RESTARTS   AGE     IP           NODE               NOMINATED NODE   READINESS GATES
-fma-dual-pods-controller-78494ffcc7-p58tc   1/1     Running             0          7m58s   10.0.0.218   ip-172-31-58-228   <none>           <none>
-my-request-5n2m6              0/1     Running             0          8m36s   10.0.0.134   ip-172-31-58-228   <none>           <none>
-my-request-5n2m6-dual-2wn7w   0/1     ContainerCreating   0          40s     <none>       ip-172-31-58-228   <none>           <none>
-$ REQ_IP=10.0.0.134
-$ curl $REQ_IP:8081/v1/dual-pods/accelerators
-["GPU-0d1d8df2-4bc7-98fe-1d41-a5d13a5866d1"]
+Expect a JSON list of GPU UUIDs, such as
+`["GPU-0d1d8df2-4bc7-98fe-1d41-a5d13a5866d1"]`.
+
+Check the launcher Pod that the dual-pods controller bound to the
+server-requesting Pod. The `dual-pods.llm-d.ai/dual` label on each Pod names
+the other, and the `dual-pods.llm-d.ai/instance` label on the
+server-requesting Pod identifies the vLLM instance in the launcher.
+
+```shell
+kubectl get pods -L dual-pods.llm-d.ai/dual,dual-pods.llm-d.ai/sleeping,dual-pods.llm-d.ai/instance
+LAUNCHER_POD=$(kubectl get pod $REQ_POD -o jsonpath='{.metadata.labels.dual-pods\.llm-d\.ai/dual}')
+kubectl get pod $LAUNCHER_POD -o yaml | yq .metadata
 ```
 
-Check the controller-created server-running pod.
-```console
-$ kubectl get po my-request-5n2m6-dual-2wn7w -oyaml | yq .metadata
-annotations:
-  dual-pods.llm-d.ai/accelerators: GPU-0d1d8df2-4bc7-98fe-1d41-a5d13a5866d1
-  dual-pods.llm-d.ai/nominal: 7O/T2msskzUzLzemXvw/fN3RGTPg9zqr8cpOyRy3VbU
-  dual-pods.llm-d.ai/requester: 811f8932-b608-416c-8a90-589b39ed9bde my-request-5n2m6
-creationTimestamp: "2025-11-21T23:30:32Z"
-finalizers:
-  - dual-pods.llm-d.ai/provider
-generateName: my-request-5n2m6-dual-
-labels:
-  dual-pods.llm-d.ai/dual: my-request-5n2m6
-  dual-pods.llm-d.ai/sleeping: "false"
-  model-reg: ibm-granite
-  model-repo: granite-3.3-2b-instruct
-name: my-request-5n2m6-dual-2wn7w
-namespace: default
-resourceVersion: "24430539"
-uid: b7aced71-3137-4205-9f50-86eb73f92a61
-$ kubectl get po my-request-5n2m6-dual-2wn7w -oyaml | yq .spec.containers[0]
-command:
-  - vllm
-  - serve
-  - --port=8000
-  - --model=ibm-granite/granite-3.3-2b-instruct
-  - --max-model-len=32768
-env:
-  - name: CUDA_VISIBLE_DEVICES
-    value: "0"
-image: docker.io/vllm/vllm-openai:v0.31.0
-imagePullPolicy: IfNotPresent
-name: inference-server
-ports:
-  - containerPort: 8080
-    name: probes
-    protocol: TCP
-  - containerPort: 8081
-    name: spi
-    protocol: TCP
-  - containerPort: 8082
-    name: proxy
-    protocol: TCP
-readinessProbe:
-  failureThreshold: 3
-  httpGet:
-    path: /health
-    port: 8000
-    scheme: HTTP
-  initialDelaySeconds: 60
-  periodSeconds: 5
-  successThreshold: 1
-  timeoutSeconds: 1
-resources:
-  limits:
-    cpu: "2"
-    memory: 6Gi
-    nvidia.com/gpu: "0"
-  requests:
-    cpu: "1"
-    memory: 250Mi
-    nvidia.com/gpu: "0"
-terminationMessagePath: /dev/termination-log
-terminationMessagePolicy: File
-volumeMounts:
-  - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
-    name: kube-api-access-9ncxb
-    readOnly: true
-```
+Check the relayed readiness. Once the vLLM instance is awake, the dual-pods
+controller relays readiness to the requester.
 
-Check the relayed readiness.
-```console
-$ kubectl wait pod/my-request-5n2m6-dual-2wn7w --for=condition=Ready --timeout=120s
-pod/my-request-5n2m6-dual-2wn7w condition met
-$ curl $REQ_IP:8080/ready
-OK
+```shell
+kubectl wait pod/$REQ_POD --for=condition=Ready --timeout=600s
+curl $REQ_IP:8080/ready
 ```
 
 Make an inference request.
 
-### Direct to inference server
-```console
-$ kubectl get po -owide
-NAME                          READY   STATUS    RESTARTS   AGE     IP           NODE               NOMINATED NODE   READINESS GATES
-fma-dual-pods-controller-78494ffcc7-p58tc   1/1     Running   0          16m     10.0.0.218   ip-172-31-58-228   <none>           <none>
-my-request-5n2m6              1/1     Running   0          17m     10.0.0.134   ip-172-31-58-228   <none>           <none>
-my-request-5n2m6-dual-2wn7w   1/1     Running   0          9m10s   10.0.0.145   ip-172-31-58-228   <none>           <none>
-$ curl -s http://10.0.0.145:8000/v1/completions \
+### Via the TCP proxy
+
+Once the bound provider had a Pod IP, the dual-pods controller configured the
+proxy, so an inference request to the server-requesting Pod reaches the model.
+The proxy forwards the TCP connection without interpreting the API request.
+The proxy's configuration shows the launcher Pod's IP and the port, from the
+`LauncherConfig`'s `inferencePorts`, that the vLLM instance listens on.
+
+```shell
+curl -s http://$REQ_IP:8081/v1/proxy/config
+curl -s http://$REQ_IP:8082/v1/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "ibm-granite/granite-3.3-2b-instruct",
     "prompt": "The capital of France is",
     "max_tokens": 30
   }'
-{"id":"cmpl-cfe04f79eb904748891561c76ae29986","object":"text_completion","created":1763768447,"model":"ibm-granite/granite-3.3-2b-instruct","choices":[{"index":0,"text":" Paris, which is known for its rich history, cultural landmarks, and iconic architecture like the Eiffel Tower and Notre","logprobs":null,"finish_reason":"length","stop_reason":null,"token_ids":null,"prompt_logprobs":null,"prompt_token_ids":null}],"service_tier":null,"system_fingerprint":null,"usage":{"prompt_tokens":5,"total_tokens":35,"completion_tokens":30,"prompt_tokens_details":null},"kv_transfer_params":null}
 ```
 
-### Via the TCP proxy
+### Direct to inference server
 
-Once the bound provider had a Pod IP, the dual-pods controller configured the
-proxy, so an inference request to the server-requesting Pod reaches the same
-model. The proxy forwards the TCP connection without interpreting the API
-request.
+The same request can go straight to the vLLM instance in the launcher Pod,
+using the address and port shown by the proxy configuration above.
 
-```console
-$ curl -s http://10.0.0.134:8081/v1/proxy/config
-{"address":"10.0.0.145","port":8000}
-$ curl -s http://10.0.0.134:8082/v1/completions \
+```shell
+curl -s http://<address>:<port>/v1/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "ibm-granite/granite-3.3-2b-instruct",
@@ -403,21 +290,17 @@ $ curl -s http://10.0.0.134:8082/v1/completions \
 ```
 
 Check the log of the server-requesting pod.
-```console
-$ kubectl logs my-request-5n2m6
-I1121 23:22:48.119370       1 server.go:64] "starting server" logger="probes-server" port="8080"
-I1121 23:22:48.142001       1 server.go:84] "Got GPU UUIDs" logger="spi-server" uuids=["GPU-0d1d8df2-4bc7-98fe-1d41-a5d13a5866d1"]
-I1121 23:22:48.142119       1 server.go:171] "starting server" logger="spi-server" port="8081"
-I1121 23:30:32.039243       1 server.go:139] "Setting ready" logger="spi-server" newReady=false
-I1121 23:37:13.904292       1 server.go:139] "Setting ready" logger="spi-server" newReady=true
+
+```shell
+kubectl logs $REQ_POD
 ```
 
-Clean up.
+Clean up. Deleting the server-requesting Pod puts its vLLM instance to sleep;
+the launcher Pod remains, for reuse, until its `LauncherConfig` is deleted.
+
 ```console
 $ kubectl delete rs my-request
-replicaset.apps "my-request" deleted
-$ kubectl delete po my-request-5n2m6-dual-2wn7w
-pod "my-request-5n2m6-dual-2wn7w" deleted
+$ kubectl delete inferenceserverconfig my-is-config
+$ kubectl delete launcherconfig my-launcher-config
 $ helm delete fma
-release "fma" uninstalled
 ```

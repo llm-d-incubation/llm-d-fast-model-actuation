@@ -28,28 +28,18 @@ package api
 // is running, the controller will rapidly poll that container until this query
 // successfully returns a result.
 
-// ServerPatchAnnotationName is the name of the annotation on the
-// server-requesting Pod that defines how to transform it into the
-// corresponding server-providing Pod. The value of the annotation is a
-// [Golang template](https://pkg.go.dev/text/template) that expands to a patch
-// in Kubernetes YAML (which subsumes JSON). In particular, it is a
-// strategic merge patch, as described in
-// https://kubernetes.io/docs/tasks/manage-kubernetes-objects/update-api-object-kubectl-patch/#use-strategic-merge-patch-to-update-a-deployment-using-the-retainkeys-strategy .
-// The server-requesting Pod's spec and label and annotation metadata are transformed
-// --- by the following procedure ---
-// into the spec and label and annotation metadata given to the kube-apiserver
-// to define the server-providing Pod.
-// 1. Remove all annotations;
-// 2. Apply the patch
-// This annotation is the single source of truth to signal that the server-requesting Pod
-// is using the server patch to define its server-providing Pod.
-// This annotation is mutually exclusive with the 'InferenceServerConfigAnnotationName' annotation.
+// ServerPatchAnnotationName is the name of an annotation that a
+// server-requesting Pod used to carry to ask for a direct (not
+// launcher-based) server-providing Pod, defined by a patch to the
+// server-requesting Pod. Direct server-providing Pods are no longer
+// supported: the dual-pods controller reports an error in the status of a
+// server-requesting Pod that has this annotation and lacks the
+// 'InferenceServerConfigAnnotationName' annotation.
 const ServerPatchAnnotationName = "dual-pods.llm-d.ai/server-patch"
 
 // InferenceServerConfigAnnotationName is the name of an annotation on the
 // server-requesting Pod. The value of the annotation is the name of the
 // InferenceServerConfig object that the server-providing Pod uses.
-// This annotation is mutually exclusive with the 'ServerPatchAnnotationName' annotation.
 const InferenceServerConfigAnnotationName = "dual-pods.llm-d.ai/inference-server-config"
 
 // StatusAnnotationName is the name of an annotation that the dual-pods controller
@@ -64,8 +54,9 @@ type ServerRequestingPodStatus struct {
 	Errors []string
 }
 
-// InferenceServerContainerName is the name of the container which is described by the server patch.
-// This container is expected to run the inference server using vLLM.
+// InferenceServerContainerName is the name of the container that stands in
+// for the inference server in a server-requesting Pod, and of the container
+// that runs the launcher in a launcher-based server-providing Pod.
 const InferenceServerContainerName = "inference-server"
 
 // AdminPortAnnotationName is the name of an annotation whose value
@@ -76,16 +67,6 @@ const AdminPortAnnotationName = "dual-pods.llm-d.ai/admin-port"
 // AdminPortDefaultValue is the default port number of the server-requesting pod
 // to be queried to get the set of associated accelerators.
 const AdminPortDefaultValue = "8081"
-
-// ProviderData is the data made available to the server patch.
-type ProviderData struct {
-	// NodeName is the name of the Node to which the Pod is bound
-	NodeName string
-
-	// LocalVolume is the name of the PVC that is dedicated to storage specific
-	// to that node.
-	LocalVolume string
-}
 
 // AcceleratorsAnnotationName is the name of an annotation that the dual-pods controller
 // maintains on both server-requesting and server-providing Pods.
