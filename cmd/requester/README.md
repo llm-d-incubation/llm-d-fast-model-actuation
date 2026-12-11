@@ -68,10 +68,12 @@ Build the dual-pods controller image.
 make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG
 ```
 
-Build and push the launcher image.
+Build and push the launcher image for an amd64 cluster. The
+`build-launcher` target builds only for `linux/amd64`; for an arm64
+cluster, use the multi-platform command in the note below.
 
 ```shell
-make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=latest
+make build-launcher push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=latest
 ```
 
 **NOTE**: The instructions here are about local testing. To build and
@@ -80,6 +82,8 @@ make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_T
 
 ```shell
 make build-and-push-requester CONTAINER_IMG_REG=$CONTAINER_IMG_REG REQUESTER_IMG_TAG=$YOUR_DESIRED_TAG
+
+make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=$YOUR_DESIRED_TAG
 
 make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG IMAGE_TAG=$YOUR_DESIRED_TAG
 ```
@@ -196,8 +200,6 @@ spec:
     spec:
       containers:
         - name: inference-server
-          command:
-          - /app/requester
           image: ${CONTAINER_IMG_REG}/requester:latest
           imagePullPolicy: Always
           ports:

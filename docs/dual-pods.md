@@ -353,10 +353,8 @@ Following are some features to note.
   so that they get allocated and assigned to the requester container
   --- even though it will not actually use them.
 
-- The Pod labels that match the right InferencePool belong in the
-  `InferenceServerConfig` (see `labels` below), not on the
-  server-requesting Pod. The dual-pods controller puts them on the
-  launcher Pod while it hosts the awake vLLM instance.
+- When using the TCP proxy, the model deployer ensures that the
+  server-requesting Pod has the labels that match the right InferencePool.
 
 Following is an example of what the referenced config object might
 look like.
@@ -724,8 +722,8 @@ The relay of readiness goes as follows.
 
 The requester container includes a TCP proxy server that can forward
 inference (and any others that use the same port, such as Prometheus
-metrics scraping) requests to the actual vLLM instance running in the
-server-providing Pod (managed by a launcher). This lets
+metrics scraping) requests to the actual vLLM instance, which is
+managed by a launcher inside the server-providing Pod. This lets
 clients send requests to the server-requesting Pod without needing to
 know the port that vLLM is listening on.
 

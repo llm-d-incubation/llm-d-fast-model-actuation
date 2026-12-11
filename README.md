@@ -85,16 +85,14 @@ The repository defines three Custom Resource Definitions (CRDs):
 These CRD definitions live in [config/crd](config/crd) and the Go
 types are in [pkg/api](pkg/api).
 
-The development roadmap started with three milestones and then shifts
-to more nuanced "releases". Milestone 2, which introduced vLLM
-sleep/wake without the launcher ("direct providers"), is finished and
-its direct providers have since been retired in favor of launchers.
-Milestone 3 (AKA minor release 0.6), which adds the launcher, is
-essentially finished; we are
-finding and fixing bugs in a series of patch releases. The next major
-step is minor release 0.7, in which we expect to introduce a TCP
-reverse-proxy in the requester Pod, to make it an even better
-representative of the inference server.
+The development roadmap started with three milestones and then shifted
+to more nuanced "releases". Milestone 2 introduced vLLM sleep/wake
+without the launcher ("direct providers"). Milestone 3 (AKA minor
+release 0.6) added the launcher. Both milestones are complete.
+Subsequent development is organized into releases and has added a TCP
+reverse-proxy in the requester Pod, making it a better representative
+of the inference server. Direct providers have since been retired in
+favor of launchers.
 
 For further design documentation, see [the docs
 directory](docs/README.md).
