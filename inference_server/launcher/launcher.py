@@ -42,7 +42,7 @@ from fastapi.responses import (
 )
 from gputranslator import GpuTranslator
 from pydantic import BaseModel
-from vllm.entrypoints.launchers.cli_args import (
+from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
     validate_parsed_serve_args,
 )
