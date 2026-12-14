@@ -306,26 +306,36 @@ class VllmInstance:
         """
         if self.process is None:
             raise HalfMade(self.instance_id)
-        if not self.process.is_alive():
-            self._cleanup_log_file()
-            return self._make_state("not_running")
-
         vllm_pid = self.process.pid
         assert vllm_pid is not None
 
-        dump_process_group(self.instance_id, vllm_pid, "before process.terminate")
+        alive = self.process.is_alive()
+        # The vLLM process can die on its own (an OOM kill, a segfault) and leave
+        # behind other members of its process group, such as an EngineCore that
+        # still holds GPU memory.  A PID is not reused while a process group with
+        # that ID exists, so if some process has this PID now then ours is gone.
+        if not alive and (
+            psutil.pid_exists(vllm_pid)
+            or not dump_process_group(self.instance_id, vllm_pid, "after vLLM exit")
+        ):
+            self._cleanup_log_file()
+            return self._make_state("not_running")
+
         # psutil.Process hashes according to (PID, create time)
-        termd: set[psutil.Process] = {psutil.Process(vllm_pid)}
+        termd: set[psutil.Process] = set()
         killd: set[psutil.Process] = set()
 
-        # Graceful termination — send SIGTERM to the vLLM process,
-        # which will propagate shutdown to the EngineCore via vLLM's
-        # own cleanup logic.
-        try:
-            self.process.terminate()
-        except psutil.Error as exn:
-            logger.error(f"For instance {self.instance_id}, terminate threw {exn}")
-        yield None
+        if alive:
+            dump_process_group(self.instance_id, vllm_pid, "before process.terminate")
+            termd.add(psutil.Process(vllm_pid))
+            # Graceful termination — send SIGTERM to the vLLM process,
+            # which will propagate shutdown to the EngineCore via vLLM's
+            # own cleanup logic.
+            try:
+                self.process.terminate()
+            except psutil.Error as exn:
+                logger.error(f"For instance {self.instance_id}, terminate threw {exn}")
+            yield None
         rounds = 1
         while rounds < 3:
             remains = dump_process_group(
