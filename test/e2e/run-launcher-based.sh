@@ -71,6 +71,15 @@ fi
 
 nl=$'\n'
 
+# compares two semver-sans-leading-v strings.
+# Both must have non-empty major.minor.patch;
+# second must not have any prerelease or build metadata.
+function version_leq() {
+    red1=${1%%-*}
+    red1=${red1%%+*}
+    (echo "$red1"; echo "$2") | sort -CV
+}
+
 function clear_img_repo() (
     set +o pipefail
     docker images --format "table {{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}" $1 | fgrep -v '<none>' | grep -vw REPOSITORY | while read name tag rest; do
@@ -97,8 +106,11 @@ fi
 clear_img_repo ko.local/test-requester
 clear_img_repo my-registry/my-namespace/test-requester
 clear_img_repo my-registry/my-namespace/test-launcher
-make build-test-requester-local
-make build-test-launcher-local
+if [ -z "$release" ] || version_leq "$release" 0.8.1; then
+    make build-test-requester-local
+    make build-test-launcher-local
+fi
+
 
 if [ -z "$release" ]; then
     clear_img_repo ko.local/dual-pods-controller
@@ -300,14 +312,19 @@ df -h
 docker exec fmatest-worker        df -h -P /dev/shm /var/lib/containerd
 docker exec fmatest-control-plane df -h -P /dev/shm /var/lib/containerd
 
-: Load the container images into the kind cluster
+if [ -z "$release" ] || version_leq "$release" 0.8.1; then
+    : Load the container images into the kind cluster
 
-make load-test-requester-local
-make load-test-launcher-local
-if [ -z "$release" ]; then
-    make load-controller-local
-    make load-populator-local
+    make load-test-requester-local
+    make load-test-launcher-local
+    if [ -z "$release" ]; then
+	make load-controller-local
+	make load-populator-local
+    fi
+else
+    : The release includes all the needed container images
 fi
+
 
 : Populate GPU map for testing
 
