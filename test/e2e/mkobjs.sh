@@ -30,6 +30,15 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# compares two semver-sans-leading-v strings.
+# Both must have non-empty major.minor.patch;
+# second must not have any prerelease or build metadata.
+function version_leq() {
+    red1=${1%%-*}
+    red1=${red1%%+*}
+    (echo "$red1"; echo "$2") | sort -CV
+}
+
 # When a node is specified, pin the ReplicaSet's pods to it.
 if [ -n "$node_name" ]; then
     node_selector="nodeSelector:
@@ -39,8 +48,15 @@ else
 fi
 
 inst=$(date +%d-%H-%M-%S)
-requester_img=$(make echo-var VAR=TEST_REQUESTER_IMG)
-launcher_img=$(make echo-var VAR=TEST_LAUNCHER_IMG)
+
+if [ -z "$FMA_RELEASE" ] || version_leq "$FMA_RELEASE" 0.8.1; then
+    requester_img=$(make echo-var VAR=TEST_REQUESTER_IMG)
+    launcher_img=$(make echo-var VAR=TEST_LAUNCHER_IMG)
+else
+    requester_img=ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/test-requester:v${FMA_RELEASE}
+    launcher_img=ghcr.io/llm-d-incubation/llm-d-fast-model-actuation/test-launcher:v${FMA_RELEASE}
+fi
+
 
 if out=$(kubectl apply "${ns_flag[@]}" -f - 2>&1 <<EOF
 apiVersion: fma.llm-d.ai/v1alpha1
