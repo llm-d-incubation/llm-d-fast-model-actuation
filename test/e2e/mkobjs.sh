@@ -142,7 +142,7 @@ spec:
       containers:
         - name: inference-server
           image: $launcher_img
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           command:
           - /bin/bash
           - "-c"
