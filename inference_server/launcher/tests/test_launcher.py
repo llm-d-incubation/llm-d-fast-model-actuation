@@ -228,6 +228,9 @@ class FakeProcTable:
     def is_alive(self, pid: int) -> bool:
         return pid in self._alive
 
+    def pid_exists(self, pid: int) -> bool:
+        return pid in self._alive
+
     def deliver(self, pid: int, sig: int) -> None:
         """Deliver `sig` to `pid`, reaping it if that signal is fatal to it."""
         entry = self._alive.get(pid)
@@ -300,6 +303,7 @@ def fake_procs():
         Process=table.Process,
         process_iter=table.process_iter,
         wait_procs=table.wait_procs,
+        pid_exists=table.pid_exists,
         NoSuchProcess=FakeNoSuchProcess,
     )
     with (
@@ -525,6 +529,72 @@ class TestVllmInstance:
         assert fake_procs.signals[engine_pid] == [signal.SIGTERM]
         assert not fake_procs.is_alive(mock_process.pid)
         assert not fake_procs.is_alive(engine_pid)
+
+    @pytest.mark.parametrize(
+        "engine_dies_on",
+        [FakeProcTable.DIES_ON_SIGTERM, FakeProcTable.DIES_ON_SIGKILL],
+        ids=["sigterm", "sigkill"],
+    )
+    @patch("launcher.multiprocessing.Process")
+    def test_instance_stop_after_vllm_process_died(
+        self,
+        mock_process_class,
+        vllm_config,
+        gpu_translator,
+        tmp_log_dir,
+        fake_procs,
+        engine_dies_on,
+    ):
+        """The rest of the process group is stopped even if vLLM already died"""
+        mock_process = MockProcess(fake_procs)
+        engine_pid = mock_process.pid + 1
+        fake_procs.add(
+            engine_pid,
+            pgid=mock_process.pid,
+            name="VLLM::EngineCore",
+            dies_on=engine_dies_on,
+        )
+        mock_process_class.return_value = mock_process
+
+        instance = VllmInstance(
+            "test-id", vllm_config, gpu_translator, log_dir=tmp_log_dir
+        )
+        instance.start()
+        # The vLLM process is OOM killed and its EngineCore lives on.
+        fake_procs.exit(mock_process.pid)
+        mock_process.simulate_exit(exitcode=-signal.SIGKILL)
+
+        instance.stop(timeout=0)
+
+        assert not fake_procs.is_alive(engine_pid)
+
+    @patch("launcher.multiprocessing.Process")
+    def test_instance_stop_spares_a_group_that_reused_the_pid(
+        self,
+        mock_process_class,
+        vllm_config,
+        gpu_translator,
+        tmp_log_dir,
+        fake_procs,
+    ):
+        """A new process that got the dead vLLM process's PID is left alone"""
+        mock_process = MockProcess(fake_procs)
+        mock_process_class.return_value = mock_process
+
+        instance = VllmInstance(
+            "test-id", vllm_config, gpu_translator, log_dir=tmp_log_dir
+        )
+        instance.start()
+        fake_procs.exit(mock_process.pid)
+        mock_process.simulate_exit(exitcode=1)
+        # The group emptied and an unrelated process now leads one with that ID.
+        fake_procs.add(mock_process.pid, name="unrelated")
+        fake_procs.add(mock_process.pid + 1, pgid=mock_process.pid)
+
+        instance.stop()
+
+        assert fake_procs.signals[mock_process.pid] == []
+        assert fake_procs.signals[mock_process.pid + 1] == []
 
     @patch("launcher.multiprocessing.Process")
     def test_instance_get_status(
