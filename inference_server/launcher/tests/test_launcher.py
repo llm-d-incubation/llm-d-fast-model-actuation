@@ -29,9 +29,13 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import psutil
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from gputranslator import GpuTranslator
+from memory_plugin.fma_memory import MemoryEndpoint, MemoryWorkerExtension
 
 # Mock vllm before importing launcher
 sys.modules["vllm"] = MagicMock()
@@ -1256,7 +1260,10 @@ class TestAPIEndpoints:
         assert data["name"] == "Multi-Instance vLLM Management API"
         assert data["version"] == "2.0"
         assert "endpoints" in data
-        assert len(data["endpoints"]) == 11
+        assert len(data["endpoints"]) == 12
+        assert data["endpoints"]["get_instance_memory"] == (
+            "GET /v2/vllm/instances/{instance_id}/memory"
+        )
 
     @patch("launcher.vllm_manager")
     def test_create_vllm_instance(self, mock_manager, client, vllm_config):
@@ -2165,6 +2172,152 @@ class TestParseRangeHeader:
         """Test that end < start raises ValueError"""
         with pytest.raises(ValueError, match="must be >= start"):
             parse_range_header("bytes=100-50")
+
+
+class TestInstanceMemory:
+    url = "/v2/vllm/instances/model/memory"
+
+    @pytest.fixture
+    def instance(self, manager, vllm_config):
+        process = MagicMock(pid=101)
+        process.is_alive.return_value = True
+        vllm_config.annotations = {"inference-port": "8000"}
+        vllm_config.env_vars = {"VLLM_PLUGINS": "other"}
+        instance = SimpleNamespace(process=process, config=vllm_config)
+        manager.instances["model"] = instance
+        with patch("launcher.vllm_manager", manager):
+            yield instance
+
+    def test_instance_lifecycle(self, client, instance, manager):
+        instance.process.is_alive.return_value = False
+        assert client.get(self.url).status_code == 409
+        del manager.instances["model"]
+        assert client.get(self.url).status_code == 404
+
+    def test_process_group(self, client, instance):
+        procs = [MagicMock(pid=i) for i in range(101, 105)]
+        for proc in procs:
+            proc.memory_full_info.return_value = SimpleNamespace(rss=80, pss=50, uss=20)
+        procs[3].memory_full_info.side_effect = psutil.NoSuchProcess(104)
+        with (
+            patch("memory.psutil.process_iter", return_value=procs),
+            patch(
+                "memory.os.getpgid", side_effect=lambda pid: 103 if pid == 103 else 101
+            ),
+            patch("launcher.sleep_memory") as query,
+        ):
+            data = client.get(self.url).json()
+            assert data["processes"] == [
+                {"pid": pid, "rss_bytes": 80, "pss_bytes": 50, "uss_bytes": 20}
+                for pid in (101, 102)
+            ]
+            assert data["total_pss_bytes"] == 100
+            assert data["host_backup_bytes"] is None
+            assert data["estimated_sleep_additional_bytes"] is None
+            query.assert_not_called()
+
+            procs[1].memory_full_info.side_effect = psutil.AccessDenied(102)
+            procs[1].memory_info.return_value = SimpleNamespace(rss=80)
+            data = client.get(self.url).json()
+            assert data["processes"][1]["rss_bytes"] == 80
+            assert data["processes"][1]["pss_bytes"] is None
+            assert data["total_pss_bytes"] is None
+
+    @pytest.mark.parametrize(
+        "ranks,expected",
+        [([[100, 0], [120, 0]], (220, 0)), ([[100, 0], None], (None, None))],
+    )
+    def test_endpoint(self, client, instance, ranks, expected):
+        instance.config.env_vars = {"VLLM_PLUGINS": "other,fma_memory"}
+        server = FastAPI()
+        plugin = MemoryEndpoint()
+        plugin.attach_router(server)
+        engine = AsyncMock()
+        args = SimpleNamespace(worker_extension_cls="fma_memory.MemoryWorkerExtension")
+        asyncio.run(plugin.init_state(engine, server.state, args))
+        assert TestClient(server).get("/plugins/fma_memory").status_code == 403
+        engine.collective_rpc.assert_not_awaited()
+        transport = httpx.ASGITransport(app=server)
+        with (
+            patch("memory.psutil.process_iter", return_value=[]),
+            patch(
+                "memory.httpx.AsyncClient",
+                return_value=httpx.AsyncClient(transport=transport),
+            ),
+            patch("memory_plugin.fma_memory.os.getpgrp", return_value=101),
+        ):
+            engine.collective_rpc.return_value = ranks
+            data = client.get(self.url).json()
+            engine.collective_rpc.assert_awaited_once_with("fma_memory")
+            assert (
+                data["host_backup_bytes"],
+                data["estimated_sleep_additional_bytes"],
+            ) == expected
+
+    @pytest.mark.parametrize("failure", ["wrong_group", "timeout", "unavailable"])
+    def test_unavailable_backup(self, client, instance, failure):
+        instance.config.env_vars = {"VLLM_PLUGINS": "fma_memory"}
+
+        def handler(request):
+            assert str(request.url) == "http://127.0.0.1:8000/plugins/fma_memory"
+            if failure == "timeout":
+                raise httpx.ReadTimeout("server busy")
+            if failure == "unavailable":
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "pgid": 102,
+                    "host_backup_bytes": 11,
+                    "estimated_sleep_additional_bytes": 0,
+                },
+            )
+
+        with (
+            patch("launcher.process_memory", return_value={"total_pss_bytes": 30}),
+            patch(
+                "memory.httpx.AsyncClient",
+                return_value=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            ),
+        ):
+            data = client.get(self.url).json()
+            assert data["total_pss_bytes"] == 30
+            assert data["host_backup_bytes"] is None
+            assert data["estimated_sleep_additional_bytes"] is None
+
+
+def test_sleep_memory_reuses_backups():
+    def allocation(tag, size):
+        return SimpleNamespace(
+            tag=tag, handle=(0, size, 0, 0), cpu_backup_tensor=None, is_asleep=False
+        )
+
+    weights = allocation("weights", 100)
+    runtime = allocation("runtime", 10)
+    graph = allocation("cudagraph", 20)
+    kv = allocation("kv_cache", 200)
+    allocator = SimpleNamespace(
+        pointer_to_data=dict(enumerate([weights, runtime, graph, kv]))
+    )
+    model = SimpleNamespace(enable_sleep_mode=True, sleep_mode_backend="cumem")
+    worker = SimpleNamespace(vllm_config=SimpleNamespace(model_config=model))
+    device = MagicMock()
+    device.get_mem_allocator_instance.return_value = allocator
+    with patch.dict(
+        sys.modules, {"vllm.device_allocator": device, "vllm.platforms": MagicMock()}
+    ):
+        sample = MemoryWorkerExtension.fma_memory
+        assert sample(worker) == (0, 130)
+        weights.cpu_backup_tensor = SimpleNamespace(nbytes=100)
+        weights.is_asleep = True
+        assert sample(worker) == (100, 30)
+        weights.is_asleep = False
+        assert sample(worker) == (100, 30)
+        model.sleep_mode_backend = "other"
+        assert sample(worker) is None
+        model.sleep_mode_backend = "cumem"
+        model.enable_sleep_mode = False
+        assert sample(worker) is None
 
 
 if __name__ == "__main__":
