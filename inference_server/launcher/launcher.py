@@ -41,6 +41,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from gputranslator import GpuTranslator
+from memory import process_memory, sleep_memory
 from pydantic import BaseModel
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -956,6 +957,7 @@ async def index():
                 "delete_all_instances": "DELETE /v2/vllm/instances",
                 "get_instance_status": "GET /v2/vllm/instances/{instance_id}",
                 "get_all_instances": "GET /v2/vllm/instances",
+                "get_instance_memory": "GET /v2/vllm/instances/{instance_id}/memory",
                 "get_instance_logs": "GET /v2/vllm/instances/{instance_id}/log",
                 "watch_instances": "GET /v2/vllm/instances/watch",
                 "get_gpu_debug": "GET /v2/gpu-debug",
@@ -1154,6 +1156,35 @@ async def get_vllm_instance_status(
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND, detail=f"Instance {instance_id} not found"
         )
+
+
+@app.get("/v2/vllm/instances/{instance_id}/memory")
+async def get_vllm_instance_memory(instance_id: str):
+    """Sample the instance process group and its optional level-1 sleep backups."""
+    instance = vllm_manager.instances.get(instance_id)
+    if instance is None:
+        raise HTTPException(HTTPStatus.NOT_FOUND, f"Instance {instance_id} not found")
+    if not instance.process or not instance.process.is_alive():
+        raise HTTPException(
+            HTTPStatus.CONFLICT, f"Instance {instance_id} is not running"
+        )
+
+    pgid = instance.process.pid
+    result = await asyncio.to_thread(process_memory, pgid)
+    config = instance.config
+    plugins = (config.env_vars or {}).get("VLLM_PLUGINS", os.getenv("VLLM_PLUGINS", ""))
+    port = (config.annotations or {}).get("inference-port")
+    sleep = None
+    if port and "fma_memory" in plugins.split(","):
+        sleep = await sleep_memory(pgid, port)
+    return {
+        "instance_id": instance_id,
+        **result,
+        "host_backup_bytes": sleep.host_backup_bytes if sleep else None,
+        "estimated_sleep_additional_bytes": (
+            sleep.estimated_sleep_additional_bytes if sleep else None
+        ),
+    }
 
 
 @app.get("/v2/vllm/instances/{instance_id}/log")
