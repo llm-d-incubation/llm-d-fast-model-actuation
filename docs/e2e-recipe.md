@@ -43,19 +43,19 @@ quay.io/user/fma/dual-pods-controller:88ce25e@sha256:0fdc3415247e47e742305738b50
 
 ```
 
-Build and push the launcher image.
-
-```shell
-make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=latest
-```
-
 In preparation for usage of the controller image that you just built, define a
 shell variable to hold the tag of the image container just built (you
 can see that tag in the last line of the output). Continuing the above
 example, that would go as follows.
 
 ```shell
-IMAGE_TAG=b699bc6 # JUST AN EXAMPLE - USE WHAT YOU BUILT
+IMAGE_TAG=88ce25e # JUST AN EXAMPLE - USE WHAT YOU BUILT
+```
+
+Build and push the launcher image.
+
+```shell
+make build-and-push-launcher CONTAINER_IMG_REG=$CONTAINER_IMG_REG LAUNCHER_IMG_TAG=latest
 ```
 
 If your cluster supports `ValidatingAdmissionPolicy` objects (which
@@ -169,8 +169,10 @@ Following are some things to keep in mind about these definitions.
   planning](dual-pods.md#main-memory-planning)).
 
 - Limit the GPU memory utilization to leave enough room for the
-  sleeping vLLM instances that `maxInstances` allows (see [GPU memory
-  planning](dual-pods.md#gpu-memory-planning)).
+  maximum number of sleeping vLLM instances that you plan to have on
+  any given GPU, including instances in other launchers.
+  `maxInstances` limits instances per launcher, not per GPU (see [GPU
+  memory planning](dual-pods.md#gpu-memory-planning)).
 
 - You may need to add a `vllm serve` argument for `--kv-cache-memory`.
   I do not understand why the default gets into trouble, but I see it
@@ -191,11 +193,13 @@ function.
 
 ```shell
 function mkrs() {
+local instance
+instance="$(date +%Y%m%d-%H%M%S)-${RANDOM}"
 kubectl apply -f - <<EOF
 apiVersion: apps/v1
 kind: ReplicaSet
 metadata:
-  name: my-request-$(date +%H-%M-%S)
+  name: my-request-${instance}
   labels:
     app: dp-example
 spec:
@@ -203,11 +207,12 @@ spec:
   selector:
     matchLabels:
       app: dp-example
+      instance: "${instance}"
   template:
     metadata:
       labels:
         app: dp-example
-        instance: "$(date +%H-%M-%S)"
+        instance: "${instance}"
       annotations:
         dual-pods.llm-d.ai/admin-port: "8081"
         dual-pods.llm-d.ai/inference-server-config: e2e-isc
@@ -264,7 +269,36 @@ structure](../pkg/api/interface.go) (see ServerRequestingPodStatus).
 
 Expect that eventually the vLLM instance is awake and serving, and
 soon after that the server-requesting Pod is marked as ready. The
-launcher's log shows the vLLM instance starting up.
+launcher's log shows it creating the vLLM instance; the instance's
+stdout/stderr is captured separately.
+
+To fetch the instance's startup log, set `REQUESTER_POD_NAME` to the
+name of the server-requesting Pod created by your ReplicaSet, then
+find its launcher and instance ID:
+
+```shell
+LAUNCHER_POD_NAME=$(kubectl get pod "$REQUESTER_POD_NAME" -o jsonpath='{.metadata.labels.dual-pods\.llm-d\.ai/dual}')
+INSTANCE_ID=$(kubectl get pod "$LAUNCHER_POD_NAME" -o jsonpath='{.metadata.annotations.dual-pods\.llm-d\.ai/instance-id}')
+```
+
+In another terminal, forward the launcher's API port, replacing
+`LAUNCHER_POD_NAME` below with the name obtained above. Leave this
+command running while fetching the log.
+
+```shell
+kubectl port-forward pod/LAUNCHER_POD_NAME 8001:8001
+```
+
+Once port forwarding is ready, run the following in the original
+terminal:
+
+```shell
+curl --fail --show-error "http://localhost:8001/v2/vllm/instances/${INSTANCE_ID}/log"
+```
+
+This returns up to the first 1 MiB of the log. For longer logs, use the
+[instance log API's byte ranges](launcher.md#get-instance-logs). Stop
+port forwarding with Ctrl-C when finished.
 
 FYI, the following commands produce Pod listings that show FYI
 information tacked on by the dual-pods controller.
