@@ -71,6 +71,23 @@ demonstrates some such rejections.
 kubectl apply -f config/validating-admission-policies.yaml
 ```
 
+Before deploying the controllers, install the FMA custom resource
+definitions (CRDs) and wait for them to become established. The Helm
+chart does not install them. On a fresh cluster, run the following
+from the repository root with authorization to manage CRDs, or ask a
+cluster administrator to do so:
+
+```shell
+kubectl apply --server-side -f config/crds.yaml
+kubectl wait --for=condition=Established --timeout=60s -f config/crds.yaml
+```
+
+On a shared cluster, coordinate CRD changes according to the
+[cluster-sharing rules](cluster-sharing.md#solution-for-the-customresourcedefinition-objects)
+rather than overwriting existing definitions. If compatible CRDs are
+already installed, skip the apply command but still wait for establishment
+before continuing.
+
 Instantiate the Helm chart for the FMA controllers. This deploys both
 the dual-pods controller and the launcher-populator by
 default. Specify the tag produced by the build above. Specify the name
@@ -372,12 +389,19 @@ running on. Observe that eventually both Pods go away.
 Whenever using sleep and wake, you have responsibility for not
 overloading the GPU memory. Plan a division of GPU memory between
 awake inference servers and sleeping ones. Thus far, we find that a
-sleeping one takes between 1 and 2 GiB of GPU memory. To be safe, plan
-on 2 GiB. A launcher holds at most `.spec.maxInstances` vLLM instances
-of its `LauncherConfig`, at most one of them awake, so you are
-planning on up to `(maxInstances - 1) * 2 GiB` of memory being used by
-sleeping ones (see [GPU memory
+sleeping one takes between 1 and 2 GiB of GPU memory. Using 2 GiB as
+an estimate, reserve `S * 2 GiB` on each GPU, where `S` is the maximum
+number of sleeping instances you plan to have on that GPU across all
+launchers. Measure the sleeping-instance memory for your workload to
+check that estimate (see [GPU memory
 planning](dual-pods.md#gpu-memory-planning)).
+
+`LauncherConfig.spec.maxInstances` limits one launcher, not one GPU.
+The `(maxInstances - 1) * 2 GiB` estimate accounts only for sleepers in
+a launcher with one awake instance. Other launchers sharing the GPU
+can also hold sleepers; a launcher with no awake instance can hold up
+to `maxInstances` of them. The per-launcher limit does not enforce the
+planned GPU-wide sleeping-instance count `S`.
 
 Testing wake-up is a little challenging when there are many GPUs
 available, because the likelihood of re-use is low. You can

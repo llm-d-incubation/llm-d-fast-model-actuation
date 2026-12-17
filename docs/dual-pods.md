@@ -510,10 +510,18 @@ deliberately leaving room because vLLM's control over its GPU memory
 usage is imprecise. To calculate the right utilization cap for your
 usage, measure the amount of GPU memory that remains in use while the
 GPU has a sleeping vLLM instance and no awake one (FYI, we have found
-little variation among the models that we have examined). Consider
-what that might sum to for `.spec.maxInstances - 1` different
-instances. Convert to a fraction of the GPU's total memory. Subtract
-that from 0.9.
+little variation among the models that we have examined). For each
+GPU, estimate the total memory needed by the maximum number of sleeping
+instances that you plan to have on that GPU, across all launchers.
+Convert that total to a fraction of the GPU's memory and subtract it
+from 0.9 when choosing the awake instance's utilization cap.
+
+`LauncherConfig.spec.maxInstances` limits instances in one launcher,
+not on one GPU. A launcher with one awake instance can also hold up to
+`maxInstances - 1` sleeping instances, while a launcher with no awake
+instance can hold up to `maxInstances` sleeping instances. Other
+launchers can retain sleepers on the same GPU, so the per-launcher
+limit alone does not bound the GPU's total sleeping-instance memory.
 
 ## Observability
 
@@ -660,13 +668,15 @@ vs. Index](#gpu-uuid-vs-index)).
 
 ### Respecting the accelerator memory budget
 
-At present the dual-pods controller uses a simple approximation: a
-limit on the number of vLLM instances in each launcher, the
-`LauncherConfig`'s `.spec.maxInstances`. At most one of those
-instances is awake, so this bounds the number of sleeping instances
-that can share the accelerators with an awake one (see [GPU memory
-planning](#gpu-memory-planning)). In our experience the amount of GPU
-memory used by a sleeping vLLM instance does not vary very much.
+At present the dual-pods controller limits the number of vLLM instances
+in each launcher using the `LauncherConfig`'s `.spec.maxInstances`.
+At most one instance in a launcher is awake. This is a per-launcher
+limit, not a GPU-wide memory budget: other launchers can retain sleeping
+instances on the same accelerators, and all instances in an unbound
+launcher can be sleeping. Plan for the combined sleeping-instance
+memory across all launchers sharing each GPU (see [GPU memory
+planning](#gpu-memory-planning)). Better control over memory usage is
+tracked in [#859](https://github.com/llm-d-incubation/llm-d-fast-model-actuation/issues/859).
 
 When a request needs a new instance and every suitable launcher is
 full, the controller reclaims capacity by deleting sleeping

@@ -90,6 +90,23 @@ make build-controller CONTAINER_IMG_REG=$CONTAINER_IMG_REG IMAGE_TAG=$YOUR_DESIR
 
 **END OF NOTE**
 
+Before deploying the controllers, install the FMA custom resource
+definitions (CRDs) and wait for them to become established. The Helm
+chart does not install them. On a fresh cluster, run the following
+from the repository root with authorization to manage CRDs, or ask a
+cluster administrator to do so:
+
+```shell
+kubectl apply --server-side -f config/crds.yaml
+kubectl wait --for=condition=Established --timeout=60s -f config/crds.yaml
+```
+
+On a shared cluster, coordinate CRD changes according to the
+[cluster-sharing rules](../../docs/cluster-sharing.md#solution-for-the-customresourcedefinition-objects)
+rather than overwriting existing definitions. If compatible CRDs are
+already installed, skip the apply command but still wait for establishment
+before continuing.
+
 Instantiate the Helm chart for the FMA controllers. This deploys both the dual-pods controller and the launcher-populator by default. Specify the tag produced by the build above. Specify the name of the ClusterRole to use for Node get/list/watch authorization, or omit if not needed.
 
 ```shell
