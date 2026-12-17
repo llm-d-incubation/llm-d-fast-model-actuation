@@ -62,9 +62,16 @@ import (
 // A Pod is a bound server-providing Pod if it has an annotation
 // with the name "dual-pods.llm-d.ai/requester"; the annotation's value should
 // be `requestingPod.UID + " " + requestingPod.Name`.
-// Every server-providing Pod is a launcher, which hosts vLLM instances;
-// an unbound launcher may hold sleeping instances.
+// A Pod is an unbound server-providing Pod if it is not bound and has the
+// "dual-pods.llm-d.ai/launcher-config-name" label, naming its LauncherConfig.
+// Every server-providing Pod runs a launcher, which hosts vLLM instances.
 // This API object metadata is the hard state about binding.
+
+// A bound server-providing Pod normally has one awake vLLM instance and may
+// also have sleeping instances. All of its instances may be sleeping during
+// transitions such as binding or unbinding. Only a bound server-providing Pod
+// may hold an awake instance; an unbound one holds only sleeping instances,
+// if any. Startup and shutdown are also transitory states of the instances.
 
 // The controller adds its finalizer when binding a server-providing Pod,
 // and removes it when unbinding or recognizing the exogenous deletion of a server-providing Pod.

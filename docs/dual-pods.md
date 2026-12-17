@@ -47,8 +47,10 @@ The server-requesting Pod:
 
 - does _not_ have a container that runs vLLM, and
 
-- has an annotation that provides what the FMA controllers need to
-  bridge from server-requesting Pod to server-providing Pod.
+- has a `dual-pods.llm-d.ai/inference-server-config` annotation that
+  names the `InferenceServerConfig` describing the requested inference
+  server and referencing the `LauncherConfig` used to create its
+  server-providing Pod.
 
 Kubernetes (in its Pod scheduler and kubelets) allocates and assigns
 accelerators to the server-requesting Pods as normal, but the
@@ -103,8 +105,8 @@ is not yet supported.
 Note: this document covers the design that uses both vLLM sleep/wake
 and launchers (milestone 3 and later). Milestone 2 used vLLM
 sleep/wake without launchers ("direct providers"); direct providers
-have since been retired (see [Upgrading from direct
-providers](#upgrading-from-direct-providers)).
+have since been retired (see [Retired direct-provider
+API](#retired-direct-provider-api)).
 
 A deployment of FMA operates within one Kubernetes API object
 namespace. The custom resources defined by FMA are namespaced.  Sadly,
@@ -130,6 +132,12 @@ object. That object provides the parameters of vLLM and also the name
 of a [`LauncherConfig`](../api/fma/v1alpha1/launcherconfig_types.go)
 object. That object, in turn, holds the template to use when creating
 the launcher Pods.
+
+The container that runs the requester must be named
+`inference-server`. The server-requesting Pod needs very little CPU
+and main memory. Its requester container must state the inference
+server's requirement for accelerators so that they get allocated and
+assigned to that container, even though it will not actually use them.
 
 Additionally,
 [`LauncherPopulationPolicy`](../api/fma/v1alpha1/launcherpopulationpolicy_types.go)
@@ -168,45 +176,20 @@ objects call for a proactive population of launchers, as follows.
 Launcher Pods list their `LauncherConfig` as their controlling owner, so
 `kubectl drain` recognizes them as managed Pods.
 
-### Upgrading from direct providers
+### Retired direct-provider API
 
-Milestone 2 also supported _direct providers_: a server-requesting Pod
+Milestone 2 supported _direct providers_: a server-requesting Pod
 with a `dual-pods.llm-d.ai/server-patch` annotation (and no
 `dual-pods.llm-d.ai/inference-server-config` annotation), from which
 the dual-pods controller derived a server-providing Pod that ran vLLM
-directly, without a launcher. Direct providers have been retired;
-convert such workloads to use an `InferenceServerConfig` and a
-`LauncherConfig` as described above.
+directly, without a launcher. Direct providers have been retired.
+FMA [does not support in-place upgrades](cluster-sharing.md#feasible-changes).
 
-The current dual-pods controller treats direct providers as follows.
-
-- A server-requesting Pod that uses the `server-patch` annotation is
-  not served. The controller only reports, in the Pod's
-  `dual-pods.llm-d.ai/status` annotation, that direct providers are no
-  longer supported.
-
-- A leftover direct server-providing Pod that is bound to a
-  server-requesting Pod is left alone while that server-requesting
-  Pod exists. When the server-requesting Pod is gone or being deleted,
-  the controller deletes the server-providing Pod instead of putting
-  it to sleep for reuse.
-
-- The controller ignores leftover _unbound_ (sleeping) direct
-  server-providing Pods, which keep holding accelerator memory. Delete
-  them when upgrading. They are the Pods that have the
-  `dual-pods.llm-d.ai/nominal` annotation, which can be listed as
-  follows.
-
-  ```shell
-  kubectl get pods -o json | jq -r '.items[] | select(.metadata.annotations["dual-pods.llm-d.ai/nominal"] != null) | .metadata.name'
-  ```
-
-The controller no longer reads the `gpu-map` ConfigMap, which it used
-to translate GPU UUIDs to indices for direct providers, and no longer
-needs permission to read ConfigMaps. The controller's `--sleeper-limit`
-flag and the Helm value `dualPodsController.sleeperLimit` have been
-removed; a controller command line that still passes that flag fails
-at startup.
+The current dual-pods controller does not serve a direct-style
+server-requesting Pod. It reports an error in the Pod's
+`dual-pods.llm-d.ai/status` annotation explaining that direct providers
+are no longer supported and identifying the
+`dual-pods.llm-d.ai/inference-server-config` annotation to use instead.
 
 ### User-initiated changes to relevant API objects
 
@@ -343,18 +326,8 @@ spec:
               memory: 250Mi
 ```
 
-Following are some features to note.
-
-- The container that runs the requester must be named
-  "inference-server".
-
-- The server-requesting Pod needs very little CPU and main memory. It
-  needs to state the inference server's requirement for accelerators,
-  so that they get allocated and assigned to the requester container
-  --- even though it will not actually use them.
-
-- When using the TCP proxy, the model deployer ensures that the
-  server-requesting Pod has the labels that match the right InferencePool.
+When using the TCP proxy, the model deployer ensures that the
+server-requesting Pod has the labels that match the right InferencePool.
 
 Following is an example of what the referenced config object might
 look like.

@@ -307,14 +307,6 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 				logger.V(2).Info("Failed to delete troubled server-providing Pod", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr, "err", err.Error())
 			}
 		}
-		// since now requestingPod could be nil, use the providingPod's launcherConfigNameLabelKey
-		// to determine whether providingPod is launcher-based
-		if _, launcherBased := providingPod.Labels[ctlrcommon.LauncherConfigNameLabelKey]; !launcherBased {
-			// A direct server-providing Pod left over from before direct providers
-			// were retired. Nothing can reuse it, so delete it rather than unbind it.
-			// Its finalizer is removed when its deletion is noticed.
-			return ctl.deleteLeftoverDirectProvider(ctx, providingPod)
-		}
 		err := ctl.ensureUnbound(ctx, serverDat, iscName, nodeDat, providingPod)
 		if err != nil {
 			return processResult{err: err, retry: true}
@@ -1681,30 +1673,6 @@ func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData,
 		logger.V(3).Info("Server-providing Pod remains unbound", "name", providingPod.Name, "resourceVersion", providingPod.ResourceVersion)
 	}
 	return nil
-}
-
-// deleteLeftoverDirectProvider requests deletion of a direct (not
-// launcher-based) server-providing Pod, which can only be left over from
-// before direct providers were retired. The caller has established that its
-// server-requesting Pod is gone or going away.
-func (ctl *controller) deleteLeftoverDirectProvider(ctx context.Context, providingPod *corev1.Pod) processResult {
-	logger := klog.FromContext(ctx)
-	delStart := time.Now()
-	err := ctl.coreclient.Pods(ctl.namespace).Delete(ctx, providingPod.Name, metav1.DeleteOptions{
-		Preconditions:     &metav1.Preconditions{UID: &providingPod.UID, ResourceVersion: &providingPod.ResourceVersion},
-		PropagationPolicy: ptr.To(metav1.DeletePropagationBackground),
-	})
-	delStartStr := delStart.Format(time.RFC3339Nano)
-	if err == nil {
-		logger.V(2).Info("Requested deletion of leftover direct server-providing Pod", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr)
-		return processResult{}
-	}
-	if apierrors.IsNotFound(err) || apierrors.IsGone(err) {
-		logger.V(2).Info("Leftover direct server-providing Pod is already gone", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr)
-		return processResult{}
-	}
-	logger.V(2).Info("Failed to delete leftover direct server-providing Pod", "providerName", providingPod.Name, "k8sCallStartTime", delStartStr, "err", err.Error())
-	return processResult{err: fmt.Errorf("failed to delete leftover direct server-providing Pod %s (started %s): %w", providingPod.Name, delStartStr, err), retry: true}
 }
 
 // maybeDeleteObsoleteInstance checks whether the launcher-based instance is obsolete
