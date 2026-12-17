@@ -19,9 +19,7 @@ There is an llm-d "well-lit path" document [in the llm-d repo](https://github.co
 
 # Dev/test
 
-- [Local dev/test in a `kind` cluster](local-test.md)
 - [Manual end-to-end testing using a real cluster](e2e-recipe.md)
-- [End-to-end testing without launcher in a `kind` cluster](../test/e2e/run.sh)
 - [End-to-end testing with launcher in a `kind` cluster](../test/e2e/run-launcher-based.sh)
 
 # CI
@@ -33,7 +31,6 @@ There is an llm-d "well-lit path" document [in the llm-d repo](https://github.co
 - [Test build of launcher image](../.github/workflows/build-launcher-image.yml)
 - [Test build of requester image](../.github/workflows/build-requester-image.yml)
 - [Test build of launcher populator image](../.github/workflows/build-populator-image.yml)
-- [End-to-end testing in CI using a `kind` cluster](../.github/workflows/pr-test-in-kind.yml)
 - [Launcher-based end-to-end testing in CI](../.github/workflows/launcher-based-e2e-test.yml)
 - [End-to-end testing on OpenShift](../.github/workflows/ci-e2e-openshift.yaml)
 - [Signed commits check](../.github/workflows/ci-signed-commits.yaml)
