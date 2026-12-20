@@ -68,7 +68,7 @@ metadata:
     fma-e2e-instance: "$inst"
 spec:
   modelServerConfig:
-    options: "--model HuggingFaceTB/SmolLM2-360M-Instruct --enforce-eager"
+    options: "--model HuggingFaceTB/SmolLM2-360M-Instruct"
     env_vars:
       VLLM_SERVER_DEV_MODE: "1"
       VLLM_LOGGING_LEVEL: "DEBUG"
@@ -88,7 +88,7 @@ metadata:
     fma-e2e-instance: "$inst"
 spec:
   modelServerConfig:
-    options: "--model Qwen/Qwen2.5-0.5B-Instruct --enforce-eager"
+    options: "--model Qwen/Qwen2.5-0.5B-Instruct"
     env_vars:
       VLLM_SERVER_DEV_MODE: "1"
       VLLM_LOGGING_LEVEL: "DEBUG"
@@ -108,7 +108,7 @@ metadata:
     fma-e2e-instance: "$inst"
 spec:
   modelServerConfig:
-    options: "--model TinyLlama/TinyLlama-1.1B-Chat-v1.0 --enforce-eager"
+    options: "--model TinyLlama/TinyLlama-1.1B-Chat-v1.0"
     env_vars:
       VLLM_SERVER_DEV_MODE: "1"
       VLLM_LOGGING_LEVEL: "DEBUG"
