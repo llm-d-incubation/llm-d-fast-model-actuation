@@ -48,7 +48,7 @@ func main() {
 
 	ns := overrides.Context.Namespace
 	if len(ns) == 0 {
-		logger.Error(nil, "You must specify a value for --ns")
+		logger.Error(nil, "You must specify a Kubernetes namespace to monitor")
 		os.Exit(1)
 	}
 
@@ -87,7 +87,9 @@ func main() {
 		inRpt := getInstancesReport(ctx, loadingRules, overrides, kubeClient, ns, httpLatencySecondsCube, fwds, &nextLocalPort)
 		lnPrefixLen, iscnPrefixLen := inRpt.getPrefixLengths()
 		_, _ = fmt.Print("\n\n\n")
-		for ln, lr := range inRpt {
+		launcherNamesSorted := sets.List(sets.KeySet(inRpt))
+		for _, ln := range launcherNamesSorted {
+			lr := inRpt[ln]
 			_, _ = fmt.Print(ln[lnPrefixLen:])
 			for _, inst := range lr.instances {
 				fmt.Print("\t" + inst.iscName[iscnPrefixLen:])
@@ -220,7 +222,8 @@ func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRule
 		args = slices.Concat([]string{"--kubeconfig", loadingRules.ExplicitPath}, args)
 	}
 	fwdCmd := exec.CommandContext(fwdCtx, "kubectl", args...)
-	fwdCmd.Stdout, fwdCmd.Stderr = os.Stdout, os.Stderr
+	// fwdCmd.Stdout = os.Stdout
+	fwdCmd.Stderr = os.Stderr
 	*nextLocalPort = 1 + *nextLocalPort
 	err := fwdCmd.Start()
 	if err != nil {
