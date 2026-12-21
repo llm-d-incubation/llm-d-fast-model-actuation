@@ -26,6 +26,7 @@ import (
 	kubemetrics "k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/api"
 	"github.com/llm-d-incubation/llm-d-fast-model-actuation/pkg/controller/common"
@@ -84,16 +85,19 @@ func main() {
 	nextLocalPort := int(18001)
 
 	for {
+		itStart := time.Now().Format(time.RFC3339)
 		inRpt := getInstancesReport(ctx, loadingRules, overrides, kubeClient, ns, httpLatencySecondsCube, fwds, &nextLocalPort)
 		lnPrefixLen, iscnPrefixLen := inRpt.getPrefixLengths()
-		_, _ = fmt.Print("\n\n\n")
+		_, _ = fmt.Printf("\n%s\n", itStart)
 		launcherNamesSorted := sets.List(sets.KeySet(inRpt))
 		for _, ln := range launcherNamesSorted {
 			lr := inRpt[ln]
 			_, _ = fmt.Print(ln[lnPrefixLen:])
 			for _, inst := range lr.instances {
 				fmt.Print("\t" + inst.iscName[iscnPrefixLen:])
-				if inst.awake {
+				if inst.awake == nil {
+					fmt.Print(" ?")
+				} else if *inst.awake {
 					fmt.Print(" A")
 				} else {
 					fmt.Print(" s")
@@ -101,6 +105,7 @@ func main() {
 			}
 			fmt.Println()
 		}
+		_, _ = fmt.Println()
 		time.Sleep(time.Second * 2)
 	}
 }
@@ -111,6 +116,7 @@ type portForwards map[string]map[int]portForward
 type portForward struct {
 	localPort int
 	cancel    func()
+	stopped   *atomic.Bool
 }
 
 // maps launcher name to launcherReport
@@ -122,7 +128,7 @@ type launcherReport struct {
 
 type instanceReport struct {
 	iscName string
-	awake   bool
+	awake   *bool
 }
 
 const localhost = "127.0.0.1"
@@ -158,7 +164,7 @@ func getInstancesReport(ctx context.Context,
 			logger.Error(err, "Unable to list instances", "launcher", launcher.Name)
 			continue
 		}
-		logger.V(3).Info("Got instance list", "namespace", ns, "launcher", launcher.Name, "instances", inSts.Instances)
+		logger.V(4).Info("Got instance list", "namespace", ns, "launcher", launcher.Name, "instances", inSts.Instances)
 		inRpts := []instanceReport{}
 		for _, inSt := range inSts.Instances {
 			iscName := inSt.Annotations[dpctlr.VllmConfigISCNameAnnotationKey]
@@ -174,17 +180,19 @@ func getInstancesReport(ctx context.Context,
 			}
 			queryURL := fmt.Sprintf("http://%s:%d/is_sleeping", localhost, localInfPort)
 			var sleepState api.SleepState
+			var awake *bool
 			_, err = dpctlr.DoHTTP(ctx, "query_sleeping", http.MethodGet, queryURL, nil, httpLatencySecondsCube, nil, dpctlr.HTTPResultConsumer{JSON: &sleepState})
 			if err != nil {
 				logger.Error(err, "Unable to query sleep state", "launcher", launcher.Name, "instance", inSt.InstanceID)
-				continue
+			} else {
+				awake = ptr.To(!sleepState.IsSleeping)
 			}
 			inRpt := instanceReport{
 				iscName: iscName,
-				awake:   !sleepState.IsSleeping,
+				awake:   awake,
 			}
 			inRpts = append(inRpts, inRpt)
-			logger.V(3).Info("Added instance report", "launcher", launcher.Name, "iscName", inRpt.iscName, "awake", inRpt.awake)
+			logger.V(4).Info("Added instance report", "launcher", launcher.Name, "iscName", inRpt.iscName, "awake", inRpt.awake)
 		}
 		ans[launcher.Name] = launcherReport{instances: inRpts}
 	}
@@ -204,7 +212,12 @@ func listLaunchers(ctx context.Context, kubeClient kubernetes.Interface, ns stri
 
 func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRules, overrides *clientcmd.ConfigOverrides, fwds portForwards, ns, launcherName string, launcherPort int, nextLocalPort *int) (int, error) {
 	if fwd, have := fwds[launcherName][launcherPort]; have {
-		return fwd.localPort, nil
+		if fwd.stopped.Load() {
+			delete(fwds[launcherName], launcherPort)
+			klog.FromContext(ctx).V(3).Info("Forgot stopped forward", "launcher", launcherName, "launcherPort", launcherPort, "localPort", fwd.localPort)
+		} else {
+			return fwd.localPort, nil
+		}
 	}
 	localPort := *nextLocalPort
 	logger := klog.FromContext(ctx).WithValues("launcher", launcherName, "launcherPort", launcherPort, "localPort", localPort)
@@ -231,7 +244,7 @@ func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRule
 		return 0, err
 	}
 	logger.V(3).Info("Succeeded to start port-forward", "cmd", fwdCmd)
-	var stopped atomic.Bool
+	stopped := new(atomic.Bool)
 	go func() {
 		err := fwdCmd.Wait()
 		stopped.Store(true)
@@ -261,7 +274,7 @@ func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRule
 	if fwds[launcherName] == nil {
 		fwds[launcherName] = map[int]portForward{}
 	}
-	fwds[launcherName][launcherPort] = portForward{localPort, fwdCancel}
+	fwds[launcherName][launcherPort] = portForward{localPort, fwdCancel, stopped}
 	return localPort, nil
 }
 
