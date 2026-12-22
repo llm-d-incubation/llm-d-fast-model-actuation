@@ -82,6 +82,51 @@ tracing (e.g., OpenTelemetry spans) could be considered.
 | **Introducing New Variant**        | As a ModelService Owner, I can deploy a newly released variant in anticipation of user requests                                         |
 | **Maintenance Planning**           | As a Cluster Operator, I can validate the cluster performance is similar or better after node maintenance schedules and upgrades         |
 
+## Cache State at the Start of Measurement
+
+Cold, warm, and hot describe the actuation path. For each run, record the
+starting state of the four caches separately. A new pod can land on a node with
+cached image layers and read weight files staged on a shared model volume.
+
+| Actuation path | Model tensors and weight files | CUDA graphs and compilation artifacts | Node-local container images | Linux filesystem page cache |
+| -------------- | ------------------------------ | ------------------------------------- | --------------------------- | --------------------------- |
+| Cold start (no FMA) | <ul><li>New vLLM process loads weights.</li><li>Weight files may already be on the model volume or in the Hugging Face cache.</li></ul> | <ul><li>New graph capture when enabled.</li><li>May reuse compatible artifacts from the standalone compile-cache mount.</li></ul> | Standalone image layers may already be cached. | Uncontrolled. Earlier reads may have cached weight file pages on this node. |
+| Cold start (with launcher) | <ul><li>New vLLM process loads weights.</li><li>Weight files may already be on the launcher volume.</li></ul> | <ul><li>New graph capture when enabled.</li><li>May reuse compatible vLLM and Triton artifacts from the launcher volume.</li></ul> | <ul><li>Launcher image layers may already be cached.</li><li>Requester image layers may already be cached.</li></ul> | Uncontrolled. Earlier reads may have cached weight file pages on this node. |
+| Warm start | <ul><li>New vLLM process loads weights.</li><li>Weight files may already be on the launcher volume or in the launcher container's filesystem.</li></ul> | <ul><li>New graph capture when enabled.</li><li>May reuse compatible vLLM and Triton artifacts from either location.</li><li>Launcher has preloaded vLLM modules.</li></ul> | <ul><li>Launcher is already running.</li><li>Requester image layers may already be cached.</li></ul> | Uncontrolled. Earlier reads may have cached weight file pages on this node. |
+| Hot start | <ul><li>vLLM instance is asleep before timing.</li><li>Level-1 sleep keeps a host-memory copy of the weights for wake-up.</li></ul> | Wake-up reuses graphs captured before sleep, if available. | <ul><li>Launcher is already running.</li><li>Requester image layers may already be cached.</li></ul> | Uncontrolled. The node may evict pages between model load and wake-up. |
+
+Use the [benchmark defaults](https://github.com/llm-d/llm-d-benchmark/blob/main/config/templates/values/defaults.yaml)
+to set up matching cache treatments across arms:
+
+- For launcher-based runs, `fma.mountModelVolume` enables the model mount.
+  `fma.modelMountPath` and `fma.modelPvcName` select its path and PVC. The
+  launcher template puts `VLLM_CACHE_ROOT` and `TRITON_CACHE_DIR` under that
+  path. With `fma.mountModelVolume: false`, a warm start can still reuse
+  weights and compilation artifacts left by an earlier vLLM process in the
+  same launcher container. Record which files were present before timing starts.
+- For the standalone baseline, record the volume selected by
+  `standalone.mountModelVolume`, `standalone.modelMountPath`, and
+  `standalone.modelPvcName`. Record the compile-cache mount (`vllmCommon.cacheMountPath`)
+  separately from the model volume and note whether it is populated. Record
+  whether each arm uses eager mode, which skips CUDA graph capture.
+- Record the image digests, nodes, and pull policies. An image pull can reuse
+  local layers even with `imagePullPolicy: Always`. Mark image and page-cache
+  residency as uncontrolled when the recipe leaves them to the node. The
+  requester image pull precedes `T_actuation`. In a cold start with a new
+  launcher, `T_cold_launcher` includes the launcher's image setup.
+
+### What to Record for Each Benchmark Scenario
+
+- **Fast Replica Scale Up.** Record the cache state for each actuation path and
+  the existing replicas before scale-up.
+- **Introducing New Variant.** For the cold-cache baseline, start without staged
+  weight files or reusable compilation artifacts for the variant. Record any
+  pre-staging or artifact reuse in other runs. Record the image and page-cache
+  states separately.
+- **Maintenance Planning.** Record the cache state before and after maintenance,
+  especially if a node or volume was replaced. Match the cache treatment on both
+  sides when comparing actuation latency independently of cache changes.
+
 
 ## Benchmarking Matrix
 
@@ -100,12 +145,6 @@ using the team's established terminology:
 > **Note on simulation:** Any of the above paths can be exercised with mock GPUs
 > (`llm-d-inference-sim` image or launcher `--mock-mode`) for CI pipelines and scenario
 > prototyping. Simulation is an orthogonal testing mode, not a separate actuation path.
->
-> **Note on caching:** For launcher-based FMA runs, override the [FMA volume settings](https://github.com/llm-d/llm-d-benchmark/blob/main/config/templates/values/defaults.yaml)
-> in your scenario. `fma.mountModelVolume` controls whether the launcher mounts the model
-> volume, `fma.modelMountPath` sets its mount path, and `fma.modelPvcName` selects the claim
-> for PVC-backed storage. The launcher stores its vLLM and Triton caches under
-> `fma.modelMountPath`. Hot start reuses the model already loaded in the sleeping instance.
 >
 > **Note on FMA M2:** FMA Milestone 2 (DPC creating standalone server-providing pods
 > without a launcher) is a distinct actuation path from the non-FMA cold start, but is
@@ -131,7 +170,7 @@ Cell annotations indicate which measurement layers apply:
 | FMA Scenario                       | Why Included | llm-d-benchmark Applicability |
 | ---------------------------------- | ------------ | ----------------------------- |
 | **Fast Replica Scale Up**          | Core FMA value proposition: how fast can the DPC bring replicas online? Directly measures the benefit of sleep/wake and launcher preloading over cold starts. | FMA spec variants with different replica counts |
-| **Introducing New Variant**        | Measures actuation latency for a previously unseen model (cold cache, no sleeping instances for this model). Assumes the launcher population controller (LPC) has already created the needed launchers. Captures the "day 1" deployment experience. | FMA scenario variants with different models and the nop harness for actuation timing |
+| **Introducing New Variant**        | Measures actuation latency for a previously unseen model from a cold-cache baseline (see _What to Record for Each Benchmark Scenario_ above), with no sleeping instance for the model. Assumes the launcher population controller (LPC) has already created the needed launchers. Captures the "day 1" deployment experience. | FMA scenario variants with different models and the nop harness for actuation timing |
 | **Maintenance Planning**           | Regression baseline: run the same scenarios before and after node maintenance or upgrades. Detects performance regressions in actuation latency. | Run the same FMA scenario before and after maintenance |
 
 ## Integration Strategy
