@@ -258,7 +258,7 @@ func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRule
 	err = wait.PollUntilContextTimeout(fwdCtx, time.Second/2, time.Second*10, false, func(ctx context.Context) (done bool, err error) {
 		conn, err := net.Dial("tcp", tgt)
 		if conn != nil {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 		}
 		if err != nil {
 			logger.V(3).Info("Could not yet connect to forwarded port")
@@ -269,7 +269,7 @@ func getFwd(ctx context.Context, loadingRules *clientcmd.ClientConfigLoadingRule
 	})
 	if err != nil {
 		fwdCancel()
-		return 0, fmt.Errorf("Could not connect to forwarded port (local=%d): %w", localPort, err)
+		return 0, fmt.Errorf("could not connect to forwarded port (local=%d): %w", localPort, err)
 	}
 	if fwds[launcherName] == nil {
 		fwds[launcherName] = map[int]portForward{}
