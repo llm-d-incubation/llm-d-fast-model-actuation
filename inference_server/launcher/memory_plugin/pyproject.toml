@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fma-memory"
+version = "0.1.0"
+
+[project.entry-points."vllm.endpoint_plugins"]
+fma_memory = "fma_memory:MemoryEndpoint"
+
+[tool.setuptools]
+py-modules = ["fma_memory"]

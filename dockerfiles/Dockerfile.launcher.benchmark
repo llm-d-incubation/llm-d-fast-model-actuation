@@ -13,10 +13,12 @@ WORKDIR /app
 # See https://github.com/vllm-project/vllm/issues/44548
 ENV USER=vllm
 
-COPY inference_server/launcher/launcher.py inference_server/launcher/gputranslator.py inference_server/launcher/launcher_pod_notifier.py /app/
+COPY inference_server/launcher/launcher.py inference_server/launcher/memory.py inference_server/launcher/gputranslator.py inference_server/launcher/launcher_pod_notifier.py /app/
+
+COPY inference_server/launcher/memory_plugin /app/memory_plugin
 
 # Install uvicorn for serving the launcher API, nvidia-ml-py for gputranslator and kubernetes
-RUN pip install --root-user-action=ignore --no-cache-dir uvicorn nvidia-ml-py kubernetes==34.1.0
+RUN pip install --root-user-action=ignore --no-cache-dir uvicorn nvidia-ml-py kubernetes==34.1.0 ./memory_plugin
 
 # This image is only intended to be run from a Pod that sets `command`.
 ENTRYPOINT []

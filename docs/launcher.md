@@ -105,10 +105,10 @@ pip install -r inference_server/launcher/requirements.txt
 
 ### Install the Launcher
 
-```bash
-# Clone or copy the launcher.py file
-# No additional installation needed
-```
+Run the Launcher from `inference_server/launcher` so it can import
+`gputranslator.py` and `memory.py`. For local CUDA sleep observations,
+install the optional plugin with `pip install ./memory_plugin` in that
+directory. The GPU Launcher image already includes the plugin.
 
 ## Build Image
 
@@ -213,6 +213,7 @@ Get service information and available endpoints.
     "delete_all_instances": "DELETE /v2/vllm/instances",
     "get_instance_status": "GET /v2/vllm/instances/{instance_id}",
     "get_all_instances": "GET /v2/vllm/instances",
+    "get_instance_memory": "GET /v2/vllm/instances/{instance_id}/memory",
     "get_instance_logs": "GET /v2/vllm/instances/{instance_id}/log",
     "watch_instances": "GET /v2/vllm/instances/watch"
   }
@@ -530,6 +531,42 @@ Get status information for a specific instance.
 **Error Responses:**
 
 - `404 Not Found`: Instance not found
+
+#### Get Instance Memory (experimental)
+
+**GET** `/v2/vllm/instances/{instance_id}/memory`
+
+The Launcher samples the instance's process group on demand. Each entry in
+`processes` contains `pid`, `rss_bytes` (resident), `pss_bytes` (shared pages
+prorated) and `uss_bytes` (private). `total_pss_bytes` sums PSS for the group.
+Unavailable measurements are `null`, including the total when any PSS is
+missing. Unknown instances return 404 and stopped instances return 409.
+
+To observe sleep backups on the GPU image, add these settings to the
+instance configuration. For direct Launcher requests, match `inference-port`
+to `--port`. The controller supplies both automatically.
+
+```json
+{
+  "options": "--model /models/example --port 8000 --enable-sleep-mode --worker-extension-cls fma_memory.MemoryWorkerExtension",
+  "env_vars": {"VLLM_PLUGINS": "fma_memory"},
+  "annotations": {"inference-port": "8000"}
+}
+```
+
+Keep any other required plugins in the comma-separated `VLLM_PLUGINS` list.
+The optional plugin queries all local tensor-parallel workers through a
+loopback endpoint. With vLLM 0.34.0's CUDA CuMem backend and level-1 sleep:
+
+- `host_backup_bytes` counts existing CPU backup tensors, including any
+  retained after wake-up.
+- `estimated_sleep_additional_bytes` counts awake weights, runtime and CUDA
+  graph allocations that still need a backup. KV cache is discarded.
+
+Both fields are `null` when the plugin is disabled or unavailable. To check an
+estimate, compare it with the change in `host_backup_bytes` across sleep.
+Backup bytes can already be reflected in PSS. Adding them to PSS would double
+count memory. Container peak usage also includes other allocations.
 
 ## Usage Examples
 
