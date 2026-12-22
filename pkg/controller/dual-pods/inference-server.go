@@ -596,7 +596,7 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 					url += stubapi.BecomeUnreadyPath
 					readiness = "unready"
 				}
-				_, err = doHTTP(ctx, "relay_"+readiness, "POST", url, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, httpResultConsumer{})
+				_, err = DoHTTP(ctx, "relay_"+readiness, "POST", url, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, HTTPResultConsumer{})
 				if err != nil {
 					logger.Error(err, "Failed to relay the readiness", "name", providingPod.Name, "readiness", readiness, "url", url)
 					return processResult{err: err, retry: true}
@@ -893,7 +893,7 @@ func (ctl *controller) selectOrReclaimLauncherPod(
 		portsByInstance := make(map[string]int32, len(insts.Instances))
 		otherVictims := make([]string, 0, len(insts.Instances))
 		for _, inst := range insts.Instances {
-			instPort, err := getVLLMInstancePort(inst)
+			instPort, err := GetVLLMInstancePort(inst)
 			if err != nil {
 				logger.V(5).Info("Deleting vLLM instance because it reports no usable port",
 					"name", launcherPod.Name,
@@ -1386,7 +1386,7 @@ func iscRoutingMetadataPresent(providingPod *corev1.Pod, routing iscRoutingMetad
 		utils.MapIsSubset(routing.Annotations, providingPod.Annotations)
 }
 
-func getVLLMInstancePort(inst InstanceState) (int32, error) {
+func GetVLLMInstancePort(inst InstanceState) (int32, error) {
 	if value, ok := inst.Annotations[VllmConfigInferencePortAnnotationKey]; ok {
 		port, err := strconv.ParseInt(value, 10, 32)
 		if err != nil {
@@ -1609,7 +1609,7 @@ func (ctl *controller) wakeUp(ctx context.Context, serverDat *serverData, reques
 	endpoint := fmt.Sprintf("%s:%d", providingPod.Status.PodIP, serverPort)
 	wakeURL := "http://" + endpoint + "/wake_up"
 	obsCube := ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": requestingPod.Annotations[api.InferenceServerConfigAnnotationName]})
-	_, err := doHTTP(ctx, "wake", "POST", wakeURL, nil, obsCube, nil, httpResultConsumer{})
+	_, err := DoHTTP(ctx, "wake", "POST", wakeURL, nil, obsCube, nil, HTTPResultConsumer{})
 	if err != nil {
 		return fmt.Errorf("failed to wake inference server at %s: %w", endpoint, err)
 	}
@@ -1629,7 +1629,7 @@ func (ctl *controller) configureProxy(ctx context.Context, serverDat *serverData
 	}
 	target := stubapi.ProxyTargetConfig{Address: providingPod.Status.PodIP, Port: uint16(serverPort)}
 	proxyURL := fmt.Sprintf("http://%s:%s%s", requestingPod.Status.PodIP, adminPort, stubapi.ProxyConfigPath)
-	_, err := doHTTP(ctx, "configure_proxy", "PUT", proxyURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": requestingPod.Annotations[api.InferenceServerConfigAnnotationName]}), target, httpResultConsumer{})
+	_, err := DoHTTP(ctx, "configure_proxy", "PUT", proxyURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": requestingPod.Annotations[api.InferenceServerConfigAnnotationName]}), target, HTTPResultConsumer{})
 	if err != nil {
 		return fmt.Errorf("failed to configure proxy of %s to reach %s: %w", requestingPod.Name, target.String(), err)
 	}
@@ -1776,7 +1776,7 @@ func (item instanceGCItem) process(ctx context.Context, ctl *controller, nodeDat
 			if inst.InstanceID == currentHash {
 				continue // not obsolete
 			}
-			instPort, err := getVLLMInstancePort(inst)
+			instPort, err := GetVLLMInstancePort(inst)
 			if err != nil {
 				logger.Error(err, "Failed to determine instance port during GC", "launcherPod", launcherPodName, "instanceID", inst.InstanceID)
 				continue
@@ -1851,7 +1851,7 @@ func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData,
 			}
 			endpoint := fmt.Sprintf("%s:%d", providingPod.Status.PodIP, serverPort)
 			sleepURL := "http://" + endpoint + "/sleep"
-			_, err := doHTTP(ctx, "sleep", "POST", sleepURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, httpResultConsumer{})
+			_, err := DoHTTP(ctx, "sleep", "POST", sleepURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, HTTPResultConsumer{})
 			if err != nil {
 				return fmt.Errorf("failed to put provider %q to sleep, POST %s: %w", serverDat.ProvidingPodName, sleepURL, err)
 			}
@@ -2130,7 +2130,7 @@ func getReducedInferenceContainerState(from *corev1.Pod) *reducedContainerState 
 func (ctl *controller) querySleeping(ctx context.Context, iscName string, providingPod *corev1.Pod, serverPort int32) (bool, error) {
 	queryURL := fmt.Sprintf("http://%s:%d/is_sleeping", providingPod.Status.PodIP, serverPort)
 	var sleepState api.SleepState
-	_, err := doHTTP(ctx, "query_sleeping", "GET", queryURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, httpResultConsumer{json: &sleepState})
+	_, err := DoHTTP(ctx, "query_sleeping", "GET", queryURL, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": iscName}), nil, HTTPResultConsumer{JSON: &sleepState})
 	return sleepState.IsSleeping, err
 }
 
@@ -2143,7 +2143,7 @@ func (ctl *controller) accelMemoryIsLowEnough(ctx context.Context, requestingPod
 	}
 	url := fmt.Sprintf("http://%s:%s%s", requestingPod.Status.PodIP, adminPort, stubapi.AcceleratorMemoryQueryPath)
 	usageMap := map[string]int64{}
-	_, err := doHTTP(ctx, "get_accel_memory_usage", "GET", url, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": requestingPod.Annotations[api.InferenceServerConfigAnnotationName]}), nil, httpResultConsumer{json: &usageMap})
+	_, err := DoHTTP(ctx, "get_accel_memory_usage", "GET", url, nil, ctl.httpLatencySecsHistograms.MustCurryWith(prometheus.Labels{"isc_name": requestingPod.Annotations[api.InferenceServerConfigAnnotationName]}), nil, HTTPResultConsumer{JSON: &usageMap})
 	if err != nil {
 		return err
 	}
@@ -2359,14 +2359,14 @@ type ObserverCube interface {
 }
 
 // This is a union type; at most one member should be non-nil
-type httpResultConsumer struct {
-	json   any
-	octets io.Writer
+type HTTPResultConsumer struct {
+	JSON   any
+	OCTETS io.Writer
 }
 
 // Do an HTTP call.
 // latencyHistogramVec needs values for labels purpose, method, status_code
-func doHTTP(ctx context.Context, purpose, method, url string, reqHeaders http.Header, latencyHistogramVec ObserverCube, requestData any, resultConsumer httpResultConsumer) (int, error) {
+func DoHTTP(ctx context.Context, purpose, method, url string, reqHeaders http.Header, latencyHistogramVec ObserverCube, requestData any, resultConsumer HTTPResultConsumer) (int, error) {
 	var reqBody io.Reader
 	if requestData != nil {
 		b, err := json.Marshal(requestData)
@@ -2383,9 +2383,9 @@ func doHTTP(ctx context.Context, purpose, method, url string, reqHeaders http.He
 		req.Header.Set("Content-Type", "application/json")
 	}
 	switch {
-	case resultConsumer.json != nil:
+	case resultConsumer.JSON != nil:
 		req.Header.Set("Accept", "application/json")
-	case resultConsumer.octets != nil:
+	case resultConsumer.OCTETS != nil:
 		req.Header.Set("Accept", "application/octet-stream")
 	}
 	for key, values := range reqHeaders {
@@ -2409,14 +2409,14 @@ func doHTTP(ctx context.Context, purpose, method, url string, reqHeaders http.He
 			err = fmt.Errorf("HTTP %s %q returned unexpected status %d; bodyReadErr=%v; responseBody=%s", method, url, resp.StatusCode, bodyReadErr, string(body))
 		} else {
 			switch {
-			case resultConsumer.json != nil:
+			case resultConsumer.JSON != nil:
 				decoder := json.NewDecoder(resp.Body)
-				bodyErr := decoder.Decode(resultConsumer.json)
+				bodyErr := decoder.Decode(resultConsumer.JSON)
 				if bodyErr != nil {
 					err = fmt.Errorf("failed to decode response to %s %q: %w", method, url, bodyErr)
 				}
-			case resultConsumer.octets != nil:
-				_, copyErr := io.Copy(resultConsumer.octets, resp.Body)
+			case resultConsumer.OCTETS != nil:
+				_, copyErr := io.Copy(resultConsumer.OCTETS, resp.Body)
 				if copyErr != nil {
 					err = fmt.Errorf("failed to read body of response to %s %q: %w", method, url, copyErr)
 				}
@@ -2438,7 +2438,7 @@ func doHTTP(ctx context.Context, purpose, method, url string, reqHeaders http.He
 // getGPUUUIDs does the HTTP GET on the given URL to fetch the assigned GPU UUIDs.
 func getGPUUUIDs(ctx context.Context, httpLatencySecsHistograms ObserverCube, url string) ([]string, error) {
 	var uuids []string
-	_, err := doHTTP(ctx, "get_gpu_uuids", "GET", url, nil, httpLatencySecsHistograms, nil, httpResultConsumer{json: &uuids})
+	_, err := DoHTTP(ctx, "get_gpu_uuids", "GET", url, nil, httpLatencySecsHistograms, nil, HTTPResultConsumer{JSON: &uuids})
 	return uuids, err
 }
 
