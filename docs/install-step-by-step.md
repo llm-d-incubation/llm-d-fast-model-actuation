@@ -2,7 +2,9 @@
 
 This document is about step-by-step installation of a given release of
 FMA. For dev/test of a general commit of the repo, see the
-[local testing guide](local-test.md). There is a [companion document
+[launcher-based end-to-end test in a `kind`
+cluster](../test/e2e/run-launcher-based.sh) and the [manual end-to-end
+test recipe](e2e-recipe.md). There is a [companion document
 about step-by-step removal of FMA](uninstall-step-by-step.md). There
 is also a companion document about [scripted
 installation](install-scripted.md).

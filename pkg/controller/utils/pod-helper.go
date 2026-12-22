@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -81,42 +80,8 @@ func removeVolumeMount(ctr *corev1.Container, volumeName string) {
 	}
 }
 
-// GetInferenceServerContainerIndexAndPort returns the index of the inference server container
-// and the port for a server-providing Pod.
-// This function is for direct (non-launcher-based) server-providing Pods.
-// The port is identified from the readinessProbe.
-// Returns (containerIndex int, inferenceServerPort int32, err error).
-func GetInferenceServerContainerIndexAndPort(pod *corev1.Pod) (int, int32, error) {
-	cIdx, err := GetInferenceServerContainerIndex(pod)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	isCtr := &pod.Spec.Containers[cIdx]
-	if isCtr.ReadinessProbe == nil {
-		return 0, 0, errors.New("the inference server container has no readinessProbe")
-	} else if isCtr.ReadinessProbe.HTTPGet == nil {
-		return 0, 0, fmt.Errorf("the readinessProbe is not an HTTPGet")
-	}
-	portIOS := isCtr.ReadinessProbe.HTTPGet.Port
-	switch portIOS.Type {
-	case intstr.Int:
-		return cIdx, portIOS.IntVal, nil
-	case intstr.String:
-		for _, port := range isCtr.Ports {
-			if port.Name == portIOS.StrVal {
-				return cIdx, port.ContainerPort, nil
-			}
-		}
-		return 0, 0, fmt.Errorf("readinessProbe port %q not found in container %q", portIOS.StrVal, isCtr.Name)
-	default:
-		return 0, 0, fmt.Errorf("the readinessProbe port has unexpected type %v", portIOS.Type)
-	}
-}
-
 // GetInferenceServerContainerIndex returns the index of the inference server container
 // in the given Pod's container list.
-// This function is for both direct (non-launcher-based) and launcher-based server-providing Pods.
 func GetInferenceServerContainerIndex(pod *corev1.Pod) (int, error) {
 	cIdx := SliceIndexFeature(pod.Spec.Containers,
 		func(ctr *corev1.Container) string { return ctr.Name },

@@ -11,9 +11,23 @@ directly via Kubernetes API polling and supports three scenarios:
 | `new_variant`  | Sequential deployment of multiple model variants | Introducing New Variant row |
 
 It operates in three modes: `kind` (local Kind cluster), `remote` (OpenShift/remote cluster),
-and `simulated` (mock mode, no real GPUs). This tooling remains functional for standalone
-FMA actuation measurements and serves as a reference for the metrics being integrated into
-llm-d-benchmark.
+and `simulated` (mock mode, no real GPUs). It serves as a reference for the metrics being
+integrated into llm-d-benchmark.
+
+**Compatibility:** this tooling was written for direct providers (milestone 2): its
+server-requesting templates in [deploy/](deploy) use the `server-patch` annotation, and it
+recognizes cold starts by the naming of directly created server-providing Pods. Released
+FMA v0.9.0 still supports direct providers. Keep the legacy benchmark configuration for
+pre-retirement releases; benchmarking a controller version containing the retirement
+requires porting the tooling to launcher-based server-requesting Pods.
+
+The `remote` mode uses an existing deployment without replacing its controller. Use it
+with a pre-retirement release and a matching requester image. The `kind` mode instead
+builds controller and test images from the source checkout and installs its local Helm
+chart; `dpc_tag` only labels those images, it does not select released source. To benchmark
+direct providers in Kind, use a matching pre-retirement source checkout (for example,
+`v0.9.0`). The post-retirement source checkout cannot run this legacy benchmark in Kind,
+even with an older image tag.
 
 ## Baseline Startup Latency
 
