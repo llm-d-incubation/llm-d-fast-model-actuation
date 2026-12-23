@@ -760,7 +760,7 @@ func (item infSvrItem) process(urCtx context.Context, ctl *controller, nodeDat *
 
 	// Bind at creation time so the launcher-populator cannot delete this pod
 	// while the vLLM instance is being set up.
-	desiredLauncherPod.Annotations = utils.MapSet(desiredLauncherPod.Annotations, requesterAnnotationKey, string(requestingPod.UID)+" "+requestingPod.Name)
+	desiredLauncherPod.Annotations = utils.MapSet(desiredLauncherPod.Annotations, ctlrcommon.RequesterAnnotationKey, string(requestingPod.UID)+" "+requestingPod.Name)
 	desiredLauncherPod.Labels = utils.MapSet(desiredLauncherPod.Labels, api.DualLabelName, requestingPod.Name)
 	// Routing labels are applied later, once the instance is serving; validation
 	// runs now so misconfiguration surfaces before we create the launcher Pod.
@@ -866,7 +866,7 @@ func (ctl *controller) selectOrReclaimLauncherPod(
 		if launcherPod.Status.Phase == corev1.PodFailed || launcherPod.DeletionTimestamp != nil {
 			continue
 		}
-		if requesterValue := launcherPod.Annotations[requesterAnnotationKey]; requesterValue != "" {
+		if requesterValue := launcherPod.Annotations[ctlrcommon.RequesterAnnotationKey]; requesterValue != "" {
 			logger.V(5).Info("Launcher Pod already bound to another requester, skipping", "name", launcherPod.Name, "boundRequester", requesterValue)
 			continue
 		}
@@ -1533,7 +1533,7 @@ func (ctl *controller) enforceSleeperBudget(ctx context.Context, serverDat *serv
 func (ctl *controller) bind(ctx context.Context, serverDat *serverData, requestingPod, providingPod *corev1.Pod, launcherState *vllmInstanceState, skipWake bool) processResult {
 	logger := klog.FromContext(ctx)
 	providingPod = providingPod.DeepCopy()
-	providingPod.Annotations = utils.MapSet(providingPod.Annotations, requesterAnnotationKey, string(requestingPod.UID)+" "+requestingPod.Name)
+	providingPod.Annotations = utils.MapSet(providingPod.Annotations, ctlrcommon.RequesterAnnotationKey, string(requestingPod.UID)+" "+requestingPod.Name)
 	if !slices.Contains(providingPod.Finalizers, providerFinalizer) {
 		providingPod.Finalizers = append(providingPod.Finalizers, providerFinalizer)
 	}
@@ -1868,8 +1868,8 @@ func (ctl *controller) ensureUnbound(ctx context.Context, serverDat *serverData,
 		providingPod.Labels = utils.MapSet(providingPod.Labels, api.SleepingLabelName, "true")
 	}
 	// Ensure requester annotation is absent
-	if _, have := providingPod.Annotations[requesterAnnotationKey]; have {
-		delete(providingPod.Annotations, requesterAnnotationKey)
+	if _, have := providingPod.Annotations[ctlrcommon.RequesterAnnotationKey]; have {
+		delete(providingPod.Annotations, ctlrcommon.RequesterAnnotationKey)
 		aChange = true
 	}
 	// Ensure finalizer is absent
@@ -2082,7 +2082,7 @@ func (serverDat *serverData) getNominalServerProvidingPod(ctx context.Context, r
 		pod.GenerateName = reqPod.Name + "-dual-"
 		pod.Finalizers = append(pod.Finalizers, providerFinalizer)
 		pod.Annotations = utils.MapSet(pod.Annotations, nominalHashAnnotationKey, nominalHash)
-		pod.Annotations[requesterAnnotationKey] = string(reqPod.UID) + " " + reqPod.Name
+		pod.Annotations[ctlrcommon.RequesterAnnotationKey] = string(reqPod.UID) + " " + reqPod.Name
 		pod.Annotations[api.AcceleratorsAnnotationName] = *serverDat.GPUIDsStr
 		pod.Labels = utils.MapSet(pod.Labels, api.DualLabelName, reqPod.Name)
 		pod.Labels[api.SleepingLabelName] = "false"
