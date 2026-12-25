@@ -37,7 +37,8 @@ from gputranslator import GpuTranslator
 sys.modules["vllm"] = MagicMock()
 sys.modules["vllm.utils"] = MagicMock()
 sys.modules["vllm.utils.argparse_utils"] = MagicMock()
-sys.modules["vllm.entrypoints.openai.api_server"] = MagicMock()
+sys.modules["vllm.entrypoints.launchers.api_server.entry"] = MagicMock()
+sys.modules["vllm.logger"] = MagicMock()
 sys.modules["vllm.entrypoints.common.cli_args"] = MagicMock()
 sys.modules["vllm.entrypoints.common.startup"] = MagicMock()
 
@@ -56,6 +57,7 @@ from launcher import (  # noqa: E402
     lifespan,
     parse_range_header,
     set_env_vars,
+    vllm_kickoff,
     watch_instances,
 )
 
@@ -2165,6 +2167,59 @@ class TestParseRangeHeader:
         """Test that end < start raises ValueError"""
         with pytest.raises(ValueError, match="must be >= start"):
             parse_range_header("bytes=100-50")
+
+
+class TestVllmKickoff:
+    """Tests for the child process entry that starts a vLLM server"""
+
+    def test_configures_logging_before_validation_and_startup(self, tmp_path):
+        """Logging args apply before validation and run_server, as in vLLM"""
+        calls = MagicMock()
+        parsed_args = SimpleNamespace(log_level="DEBUG")
+        calls.make_arg_parser.return_value.parse_args.return_value = parsed_args
+        config = VllmConfig(options="--model test-model --log-level DEBUG")
+
+        with (
+            patch("launcher.os.setpgrp"),
+            patch("launcher._close_inherited_sockets"),
+            patch("launcher.os.open", return_value=99),
+            patch("launcher.os.dup2"),
+            patch("launcher.os.close"),
+            patch("launcher.os.fdopen"),
+            patch.object(sys, "stdout", MagicMock()),
+            patch.object(sys, "stderr", MagicMock()),
+            patch("launcher.cli_env_setup", calls.cli_env_setup),
+            patch("launcher.FlexibleArgumentParser"),
+            patch("launcher.make_arg_parser", calls.make_arg_parser),
+            patch(
+                "launcher.configure_logging_from_args",
+                calls.configure_logging_from_args,
+            ),
+            patch(
+                "launcher.validate_parsed_serve_args",
+                calls.validate_parsed_serve_args,
+            ),
+            patch("launcher.run_server", calls.run_server),
+            patch("launcher.uvloop.run", calls.uvloop_run),
+        ):
+            vllm_kickoff(config, str(tmp_path / "instance.log"), False)
+
+        names = [name for name, _, _ in calls.mock_calls]
+        assert names == [
+            "cli_env_setup",
+            "make_arg_parser",
+            "make_arg_parser().parse_args",
+            "configure_logging_from_args",
+            "validate_parsed_serve_args",
+            "run_server",
+            "uvloop_run",
+        ]
+        calls.make_arg_parser.return_value.parse_args.assert_called_once_with(
+            ["--model", "test-model", "--log-level", "DEBUG"]
+        )
+        calls.configure_logging_from_args.assert_called_once_with(parsed_args)
+        calls.validate_parsed_serve_args.assert_called_once_with(parsed_args)
+        calls.run_server.assert_called_once_with(parsed_args)
 
 
 if __name__ == "__main__":

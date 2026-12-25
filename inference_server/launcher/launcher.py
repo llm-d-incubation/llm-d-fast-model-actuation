@@ -47,7 +47,8 @@ from vllm.entrypoints.common.cli_args import (
     validate_parsed_serve_args,
 )
 from vllm.entrypoints.common.startup import cli_env_setup
-from vllm.entrypoints.openai.api_server import run_server
+from vllm.entrypoints.launchers.api_server.entry import run_server
+from vllm.logger import configure_logging_from_args
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 MAX_LOG_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MB default for API response
@@ -1331,6 +1332,9 @@ def vllm_kickoff(vllm_config: VllmConfig, log_file_path: str, debug_gpu_memory: 
     )
     parser = make_arg_parser(parser)
     args = parser.parse_args(receive_args)
+    # Apply --log-level and --logging-config before validation and startup,
+    # as vLLM's own api_server entry point does.
+    configure_logging_from_args(args)
     validate_parsed_serve_args(args)
 
     uvloop.run(run_server(args))
